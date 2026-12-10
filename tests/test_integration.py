@@ -682,3 +682,35 @@ async def test_long_state_is_truncated(hass: HomeAssistant, setup_home, api):
     st = _sensor(hass, "warnings")
     assert len(st.state) == 255 and st.state.endswith("…")
     assert len(st.attributes["items"]) == len(kinds)
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_warning_parse_crash_does_not_break_weather(hass: HomeAssistant, setup_home, api, caplog):
+    with patch("custom_components.jma_weather.coordinator.parse_warnings",
+               side_effect=RuntimeError("boom")):
+        await _setup(hass, entry(warning_area="0110000"))
+    st = hass.states.get(_entity_id(hass))
+    assert st.state not in ("unavailable", "unknown")
+    assert _sensor(hass, "warnings").state == "unavailable"
+    assert any("想定外のエラー" in p for p in st.attributes["problems"])
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_options_flow_works_without_area_table(hass: HomeAssistant, setup_home, api):
+    e = entry(warning_area="0110000", warning_area_name="札幌市")
+    await _setup(hass, e)
+    with patch("custom_components.jma_weather.config_flow.JmaApi") as cls:
+        mock = AsyncMock()
+        mock.forecast.return_value = load("forecast_016000.json")
+        mock.amedas_table.return_value = AMEDAS_TABLE
+        mock.area_table.side_effect = JmaError("down")
+        cls.return_value = mock
+        result = await hass.config_entries.options.async_init(e.entry_id)
+        assert result["type"] is FlowResultType.FORM
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {CONF_STATION: "14121", CONF_TEMP_SOURCE: "open_meteo", CONF_TEMP_STATION: "15356"},
+        )
+        await hass.async_block_till_done()
+    assert e.options[CONF_STATION] == "14121"
+    assert e.options[CONF_WARNING_AREA] == "0110000"

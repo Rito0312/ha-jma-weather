@@ -99,7 +99,11 @@ async def _details(
     forecast = await api.forecast(office)
     table = await api.amedas_table()
     stations = nearest_stations(table, hass.config.latitude, hass.config.longitude)
-    towns = municipalities(await api.area_table(), office)
+    try:
+        towns = municipalities(await api.area_table(), office)
+    except JmaError:
+        # 警報の市区町村は任意なので、一覧が取れなくても他の設定はできるようにする
+        towns = []
     return (
         forecast_areas(forecast),
         temperature_stations(forecast),

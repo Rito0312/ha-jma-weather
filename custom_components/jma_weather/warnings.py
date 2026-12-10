@@ -13,8 +13,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
+
+_JST = timezone(timedelta(hours=9))
 
 # よく見る発表中の状態（これ以外の発表中の状態は problems に記録する）
 KNOWN_ACTIVE_STATUSES = frozenset({"発表", "継続"})
@@ -146,9 +148,11 @@ def _report_time(report: dict) -> datetime | None:
     if not isinstance(value, str):
         return None
     try:
-        return datetime.fromisoformat(value)
+        when = datetime.fromisoformat(value)
     except ValueError:
         return None
+    # 時差の無い時刻が混ざっても比べられるように、日本時間とみなす
+    return when.replace(tzinfo=_JST) if when.tzinfo is None else when
 
 
 def _code(value: Any) -> str | None:
@@ -160,6 +164,15 @@ def _code(value: Any) -> str | None:
     if isinstance(value, str) and value.strip():
         return value.strip().zfill(2)
     return None
+
+
+def _additions(value: Any) -> list[str]:
+    """付加事項（["竜巻"] など）. 形が違っても警報そのものは落とさない."""
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, list):
+        return [str(a) for a in value if a]
+    return []
 
 
 def parse_warnings(data: Any, area_code: str) -> WarningState:
@@ -239,7 +252,7 @@ def parse_warnings(data: Any, area_code: str) -> WarningState:
                 status=str(status),
                 report_type=report_type,
                 report_time=when,
-                additions=[str(a) for a in kind.get("additions") or [] if a],
+                additions=_additions(kind.get("additions")),
             )
         )
     if seen_reports == 0:

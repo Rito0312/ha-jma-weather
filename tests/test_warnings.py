@@ -178,3 +178,15 @@ def test_municipalities():
     assert municipalities(table, "016000") == [("0110000", "札幌市"), ("0121700", "江別市")]
     assert municipalities(table, "999999") == []
     assert municipalities(None, "016000") == []
+
+
+def test_odd_fields_do_not_drop_warning():
+    data = [
+        report("VPWW55", "2026-07-01T10:00:00",  # 時差なし
+               {"0000001": [{"code": "03", "status": "発表", "additions": 5}]}),
+        report("VPWW61", "2026-07-01T11:00:00+09:00",
+               {"0000001": [{"code": "14", "status": "発表", "additions": "竜巻"}]}),
+    ]
+    state = parse_warnings(data, "0000001")
+    assert state.summary == "レベル３大雨警報、雷注意報（竜巻）"
+    assert state.report_time.isoformat() == "2026-07-01T11:00:00+09:00"

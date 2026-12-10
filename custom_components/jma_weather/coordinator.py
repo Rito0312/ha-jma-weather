@@ -229,10 +229,15 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
             return
         try:
             state = parse_warnings(raw, area)
-        except (WarningFormatError, TypeError, AttributeError) as err:
+        except (WarningFormatError, TypeError, AttributeError, KeyError) as err:
             self._problem(
                 SOURCE_WARNING, f"読み取れません（データの形式・市区町村コードが変わった可能性: {err}）"
             )
+            return
+        except Exception as err:  # noqa: BLE001
+            # 警報の読み取りの想定外の失敗で、天気まで使用不可にしない
+            _LOGGER.exception("警報・注意報の読み取りで想定外のエラー")
+            self._problem(SOURCE_WARNING, f"読み取れません（想定外のエラー: {err!r}）")
             return
         self._warnings = state
         self._warnings_at = dt_util.utcnow()
