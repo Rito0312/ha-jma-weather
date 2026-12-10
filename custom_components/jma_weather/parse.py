@@ -23,6 +23,9 @@ SNOWY_RAINY = "snowy-rainy"
 
 RAIN_LIKE = {RAINY, POURING, LIGHTNING_RAINY, SNOWY, SNOWY_RAINY}
 
+# 推計気象分布の雨・雪を、雨量計が0でも信じる時間（対象時刻からの分）
+ANALYSIS_RAIN_TRUST_MIN = 30
+
 # 大雨・暴風雨・強く降る
 _POURING_CODES = {"306", "308", "328"}
 
@@ -358,6 +361,7 @@ def current_condition(
     today_condition: str | None,
     sun_elevation: float | None,
     analysis: str | None = None,
+    analysis_age: float | None = None,
 ) -> tuple[str | None, str]:
     """今の天気と、その根拠.
 
@@ -365,9 +369,14 @@ def current_condition(
     today_condition: 今日の予報の天気（夜や日照が無い地点で使う）
     sun_elevation: 太陽の高度（度）
     analysis: 推計気象分布の天気（新しいものだけ。無ければ None）
+    analysis_age: 推計気象分布の対象時刻からの経過（分）
 
     順番: アメダスの降水（10分ごとで速い）→ 推計気象分布（気象衛星・解析雨量。
     アメダスで拾えない弱い雨や、夜の晴れ・くもりも分かる）→ アメダスの日照 → 予報
+
+    推計気象分布は1時間ごとなので、
+    - 雨・雪でも、30分より古く、アメダスの雨量計が直近ずっと0なら「止んだ」としてくもり
+    - 昼に日照の観測があれば、晴れ・くもりは日照を使う（10分ごとで、晴れ時々くもりも分かる）
     """
     latest = recent[-1] if recent else None
     temp = latest.temperature if latest else None
@@ -385,16 +394,24 @@ def current_condition(
         return RAINY, "amedas_precipitation"
 
     night = sun_elevation is not None and sun_elevation < 0
+    sun = [o.sun_10m for o in recent if o.sun_10m is not None]
+    sunshine_ok = bool(sun) and sun_elevation is not None and sun_elevation >= MIN_SUN_ELEVATION
 
     if analysis is not None:
-        if analysis == SUNNY and night:
-            return CLEAR_NIGHT, "jma_analysis"
-        if analysis == RAINY and today_condition == LIGHTNING_RAINY:
-            return LIGHTNING_RAINY, "jma_analysis"
-        return analysis, "jma_analysis"
+        if analysis in RAIN_LIKE:
+            stale = analysis_age is None or analysis_age > ANALYSIS_RAIN_TRUST_MIN
+            if rain and stale:
+                # 雨量計は直近ずっと0で、推計は古い → もう止んでいる
+                return CLOUDY, "jma_analysis"
+            if analysis == RAINY and today_condition == LIGHTNING_RAINY:
+                return LIGHTNING_RAINY, "jma_analysis"
+            return analysis, "jma_analysis"
+        if not sunshine_ok:
+            if analysis == SUNNY and night:
+                return CLEAR_NIGHT, "jma_analysis"
+            return analysis, "jma_analysis"
 
-    sun = [o.sun_10m for o in recent if o.sun_10m is not None]
-    if sun and sun_elevation is not None and sun_elevation >= MIN_SUN_ELEVATION:
+    if sunshine_ok:
         ratio = sum(sun) / (10.0 * len(sun))
         if ratio >= SUNNY_RATIO:
             return SUNNY, "amedas_sunshine"
@@ -775,6 +792,7 @@ def png_palette_pixel(data: bytes, px: int, py: int) -> tuple[int, int, int] | N
     """パレット形式の PNG の1画素の色（透明なら None）.
 
     推計気象分布のタイルはパレット形式（4bit）。必要な行までだけ展開する。
+    データの無いところは、全面透明の灰色＋透明度の PNG が返る（その画素が透明なら None）。
     想定外の形式は ValueError。
     """
     if data[:8] != b"\x89PNG\r\n\x1a\n":
@@ -806,11 +824,15 @@ def png_palette_pixel(data: bytes, px: int, py: int) -> tuple[int, int, int] | N
     width = int.from_bytes(header[0:4], "big")
     height = int.from_bytes(header[4:8], "big")
     depth, color_type, interlace = header[8], header[9], header[12]
-    if color_type != 3 or interlace != 0 or depth not in (1, 2, 4, 8) or not palette:
+    palette_png = color_type == 3 and depth in (1, 2, 4, 8) and palette
+    grey_alpha = color_type == 4 and depth == 8  # データなしのタイル
+    if interlace != 0 or not (palette_png or grey_alpha):
         raise ValueError(f"想定外の PNG（色の形式 {color_type}、ビット数 {depth}、インターレース {interlace}）")
     if not (0 <= px < width and 0 <= py < height):
         raise ValueError("画素がタイルの外です")
-    stride = (width * depth + 7) // 8
+    bits = 16 if grey_alpha else depth  # 1画素のビット数
+    bpp = max(1, bits // 8)  # フィルタで比べる左の画素までのバイト数
+    stride = (width * bits + 7) // 8
     decomp = zlib.decompressobj()
     need = (py + 1) * (stride + 1)
     raw = decomp.decompress(bytes(idat), need)
@@ -823,20 +845,20 @@ def png_palette_pixel(data: bytes, px: int, py: int) -> tuple[int, int, int] | N
         kind = raw[start]
         line = bytearray(raw[start + 1:start + 1 + stride])
         if kind == 1:
-            for i in range(1, stride):
-                line[i] = (line[i] + line[i - 1]) & 0xFF
+            for i in range(bpp, stride):
+                line[i] = (line[i] + line[i - bpp]) & 0xFF
         elif kind == 2:
             for i in range(stride):
                 line[i] = (line[i] + prev[i]) & 0xFF
         elif kind == 3:
             for i in range(stride):
-                left = line[i - 1] if i else 0
+                left = line[i - bpp] if i >= bpp else 0
                 line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
         elif kind == 4:
             for i in range(stride):
-                a = line[i - 1] if i else 0
+                a = line[i - bpp] if i >= bpp else 0
                 b = prev[i]
-                c = prev[i - 1] if i else 0
+                c = prev[i - bpp] if i >= bpp else 0
                 p = a + b - c
                 pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
                 pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
@@ -844,6 +866,10 @@ def png_palette_pixel(data: bytes, px: int, py: int) -> tuple[int, int, int] | N
         elif kind != 0:
             raise ValueError(f"想定外の PNG のフィルタ {kind}")
         prev = line
+    if grey_alpha:
+        if line[px * 2 + 1] == 0:
+            return None
+        raise ValueError("想定外の PNG（灰色＋透明度で、透明でない画素）")
     bit = px * depth
     index = (line[bit // 8] >> (8 - depth - bit % 8)) & ((1 << depth) - 1)
     if index >= len(palette):
@@ -853,9 +879,13 @@ def png_palette_pixel(data: bytes, px: int, py: int) -> tuple[int, int, int] | N
     return palette[index]
 
 
+# 灰色: 凡例に無く、天気が決められない（データなし）ところの色とみられる
+ANALYSIS_NO_DATA_COLORS = {(90, 90, 90)}
+
+
 def analysis_condition(color: tuple[int, int, int] | None) -> str | None:
-    """タイルの色 → 天気. 透明（データなし）は None. 知らない色は ValueError."""
-    if color is None:
+    """タイルの色 → 天気. 透明・灰色（データなし）は None. 知らない色は ValueError."""
+    if color is None or tuple(color) in ANALYSIS_NO_DATA_COLORS:
         return None
     condition = ANALYSIS_COLORS.get(tuple(color))
     if condition is None:

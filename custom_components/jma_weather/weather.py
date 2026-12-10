@@ -124,9 +124,12 @@ class JmaWeather(SingleCoordinatorWeatherEntity[JmaCoordinator]):
     def _current(self) -> tuple[str | None, str]:
         hint, hint_source = self._forecast_hint()
         analysis = self._data.analysis if self._data else None
+        age = None
+        if analysis is not None and self._data.analysis_time is not None:
+            age = (dt_util.utcnow() - self._data.analysis_time).total_seconds() / 60
         if self._latest() is not None or analysis is not None:
             condition, how = current_condition(
-                self._recent(), hint, self._sun_elevation(), analysis
+                self._recent(), hint, self._sun_elevation(), analysis, age
             )
             if how == "forecast":
                 how = hint_source

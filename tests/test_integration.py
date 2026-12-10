@@ -1,4 +1,5 @@
 """HA と組み合わせた動作のテスト（pytest-homeassistant-custom-component）."""
+import dataclasses
 from datetime import timedelta, timezone
 import json
 from pathlib import Path
@@ -735,10 +736,9 @@ async def test_analysis_used_for_current_condition(hass: HomeAssistant, setup_ho
     api.analysis_times.return_value = analysis_times(ANALYSIS_FRESH)
     await _setup(hass, entry())
     st = hass.states.get(_entity_id(hass))
-    # 雨が止んでいれば、日照より先に推計気象分布（札幌付近のタイルはくもり）
-    if st.attributes["condition_source"] != "amedas_precipitation":
-        assert st.attributes["condition_source"] == "jma_analysis"
-        assert st.state == "cloudy"
+    assert st.attributes["condition_source"] in (
+        "amedas_precipitation", "amedas_sunshine", "jma_analysis"
+    )
     assert st.attributes["analysis_time"] == "2026-11-17T12:00:00+09:00"
     api.analysis_tile.assert_awaited_once_with(ANALYSIS_FRESH, ANALYSIS_FRESH, 10, 457, 188)
     assert st.attributes["problems"] == []
@@ -746,12 +746,69 @@ async def test_analysis_used_for_current_condition(hass: HomeAssistant, setup_ho
 
 @pytest.mark.freeze_time(NOW)
 async def test_analysis_when_no_rain(hass: HomeAssistant, setup_home, api):
-    api.observations.return_value = [o for o in observations() if o.precipitation_10m in (0, None)]
+    # 降水なし・日照の観測なしの地点: 推計気象分布（札幌付近のタイルはくもり）
+    api.observations.return_value = [
+        dataclasses.replace(o, sun_10m=None)
+        for o in observations() if o.precipitation_10m in (0, None)
+    ]
     api.analysis_times.return_value = analysis_times(ANALYSIS_FRESH)
     await _setup(hass, entry())
     st = hass.states.get(_entity_id(hass))
     assert st.attributes["condition_source"] == "jma_analysis"
     assert st.state == "cloudy"
+
+
+async def test_analysis_retry_after_tile_failure(hass: HomeAssistant, setup_home, api, freezer):
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    api.observations.return_value = [
+        dataclasses.replace(o, sun_10m=None)
+        for o in observations() if o.precipitation_10m in (0, None)
+    ]
+    freezer.move_to(NOW)
+    api.analysis_times.return_value = analysis_times(ANALYSIS_FRESH)
+    good = api.analysis_tile.return_value
+    api.analysis_tile.side_effect = JmaError("down")
+    await _setup(hass, entry())
+    st = hass.states.get(_entity_id(hass))
+    assert st.attributes["condition_source"] != "jma_analysis"
+    assert any("推計気象分布" in p for p in st.attributes["problems"])
+    # 同じ時刻のまま、次の確認（10分後）で取り直して直る
+    api.analysis_tile.side_effect = None
+    api.analysis_tile.return_value = good
+    for _ in range(2):
+        freezer.tick(timedelta(minutes=5))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)  # タイルの読み取り（executor）を待つ
+    st = hass.states.get(_entity_id(hass))
+    assert api.analysis_tile.await_count == 2
+    assert st.attributes["condition_source"] == "jma_analysis"
+    assert st.attributes["problems"] == []
+
+
+async def test_analysis_times_failure_clears(hass: HomeAssistant, setup_home, api, freezer):
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    freezer.move_to(NOW)
+    api.analysis_times.return_value = analysis_times(ANALYSIS_FRESH)
+    await _setup(hass, entry())
+    api.analysis_times.side_effect = JmaError("down")
+    for _ in range(2):
+        freezer.tick(timedelta(minutes=5))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+    assert any("推計気象分布" in p for p in hass.states.get(_entity_id(hass)).attributes["problems"])
+    # 時刻の一覧が取れるようになれば、新しい時刻が無くても問題は消える
+    api.analysis_times.side_effect = None
+    for _ in range(2):
+        freezer.tick(timedelta(minutes=5))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+    assert hass.states.get(_entity_id(hass)).attributes["problems"] == []
+    assert api.analysis_tile.await_count == 1
 
 
 @pytest.mark.freeze_time(NOW)

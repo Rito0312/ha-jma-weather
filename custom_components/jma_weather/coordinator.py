@@ -109,6 +109,7 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         self._warnings: WarningState | None = None
         self._analysis: str | None = None
         self._analysis_time: datetime | None = None
+        self._analysis_key: tuple[str, str] | None = None  # (basetime, validtime)
         self._analysis_checked: datetime | None = None
         self._warnings_at: datetime | None = None
         self._failing: dict[str, str] = {}
@@ -246,9 +247,10 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         except (ValueError, TypeError) as err:
             self._problem(SOURCE_ANALYSIS, f"読み取れません（データの形式が変わった可能性: {err}）")
             return
+        if self._analysis_key == (basetime, validtime):
+            self._recovered(SOURCE_ANALYSIS)  # 時刻の一覧は取れた（新しい時刻は無い）
+            return
         when = utc_stamp(validtime)
-        if self._analysis_time == when:
-            return  # 新しい時刻は無い
         x, y, px, py = analysis_tile_position(lat, lon)
         try:
             body = await self.api.analysis_tile(basetime, validtime, ANALYSIS_ZOOM, x, y)
@@ -266,6 +268,7 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
             return
         self._analysis = condition
         self._analysis_time = when
+        self._analysis_key = (basetime, validtime)
         self._recovered(SOURCE_ANALYSIS)
 
     async def _update_warnings(self, office: str, area: str) -> None:

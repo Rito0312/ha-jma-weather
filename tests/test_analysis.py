@@ -34,12 +34,12 @@ def _chunk(kind: bytes, body: bytes) -> bytes:
     return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
 
 
-def _filter(line: bytes, prev: bytes, kind: int) -> bytes:
+def _filter(line: bytes, prev: bytes, kind: int, bpp: int = 1) -> bytes:
     out = bytearray()
     for i, v in enumerate(line):
-        a = line[i - 1] if i else 0
+        a = line[i - bpp] if i >= bpp else 0
         b = prev[i]
-        c = prev[i - 1] if i else 0
+        c = prev[i - bpp] if i >= bpp else 0
         if kind == 0:
             pred = 0
         elif kind == 1:
@@ -154,9 +154,12 @@ def _obs(rain=0.0, sun=None, temp=5.0):
                        precipitation_1h=rain, sun_10m=sun)
 
 
-def test_condition_uses_analysis_before_sunshine():
-    # 日照は晴れでも、推計気象分布があればそちら
-    assert current_condition([_obs(sun=10)] * 3, SUNNY, 40.0, CLOUDY) == (CLOUDY, "jma_analysis")
+def test_condition_daytime_sunshine_before_analysis():
+    # 昼に日照の観測があれば、晴れ・くもりは日照（10分ごと）
+    assert current_condition([_obs(sun=10)] * 3, SUNNY, 40.0, CLOUDY, 20) == (SUNNY, "amedas_sunshine")
+    # 日照の観測が無い地点・朝夕は推計気象分布
+    assert current_condition([_obs()] * 3, SUNNY, 40.0, CLOUDY, 20) == (CLOUDY, "jma_analysis")
+    assert current_condition([_obs(sun=10)] * 3, SUNNY, 5.0, CLOUDY, 20) == (CLOUDY, "jma_analysis")
 
 
 def test_condition_amedas_rain_first():
@@ -164,14 +167,52 @@ def test_condition_amedas_rain_first():
 
 
 def test_condition_light_rain_from_analysis():
-    # アメダスの雨量計では 0 でも（0.5mm 未満の弱い雨）、推計気象分布が雨なら雨
-    assert current_condition([_obs()] * 3, CLOUDY, 40.0, RAINY) == (RAINY, "jma_analysis")
-    assert current_condition([], LIGHTNING_RAINY, 40.0, RAINY) == (LIGHTNING_RAINY, "jma_analysis")
+    # アメダスの雨量計では 0 でも（0.5mm 未満の弱い雨）、新しい推計気象分布が雨なら雨
+    assert current_condition([_obs(sun=0)] * 3, CLOUDY, 40.0, RAINY, 20) == (RAINY, "jma_analysis")
+    assert current_condition([], LIGHTNING_RAINY, 40.0, RAINY, 20) == (LIGHTNING_RAINY, "jma_analysis")
+
+
+def test_condition_stale_rain_from_analysis_ends():
+    # 推計が30分より古く、雨量計が0 → 止んだとしてくもり
+    assert current_condition([_obs()] * 3, CLOUDY, -5.0, RAINY, 45) == (CLOUDY, "jma_analysis")
+    assert current_condition([_obs()] * 3, SNOWY, -5.0, SNOWY_RAINY, 45) == (CLOUDY, "jma_analysis")
+    assert current_condition([_obs()] * 3, CLOUDY, -5.0, RAINY, None) == (CLOUDY, "jma_analysis")
+    # 雨量計が無い地点では推計の雨のまま
+    assert current_condition([_obs(rain=None)] * 3, CLOUDY, -5.0, RAINY, 45) == (RAINY, "jma_analysis")
+    assert current_condition([], CLOUDY, -5.0, SNOWY, 45) == (SNOWY, "jma_analysis")
 
 
 def test_condition_night_clear():
-    assert current_condition([_obs()], None, -20.0, SUNNY) == (CLEAR_NIGHT, "jma_analysis")
+    assert current_condition([_obs()], None, -20.0, SUNNY, 20) == (CLEAR_NIGHT, "jma_analysis")
 
 
 def test_condition_without_analysis_unchanged():
     assert current_condition([_obs(sun=10)] * 3, None, 40.0)[1] == "amedas_sunshine"
+
+
+def test_no_data_colour():
+    assert analysis_condition((90, 90, 90)) is None
+
+
+def _grey_alpha_png(alpha: int, w: int = 4, h: int = 3) -> bytes:
+    raw = bytearray()
+    prev = bytes(w * 2)
+    for r in range(h):
+        line = bytes([128, alpha] * w)
+        kind = (1, 3, 4)[r % 3]
+        raw.append(kind)
+        raw += _filter(line, prev, kind, bpp=2)
+        prev = line
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 4, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(bytes(raw)))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def test_blank_tile_is_no_data():
+    # データの無いところは、全面透明の灰色＋透明度の PNG
+    assert png_palette_pixel(_grey_alpha_png(0), 3, 2) is None
+    with pytest.raises(ValueError):
+        png_palette_pixel(_grey_alpha_png(255), 3, 2)
