@@ -209,7 +209,8 @@ def parse_warnings(data: Any, area_code: str) -> WarningState:
             None,
         )
         if area is None:
-            problems.append(f"{report_type}: 市区町村 {area_code} がありません")
+            # 内陸の市区町村は高潮・波浪の報に載らないことがあるので、問題にはしない
+            # （どの報にも無いときだけ WarningFormatError）
             continue
         found = True
         for kind in area.get("kinds") or []:

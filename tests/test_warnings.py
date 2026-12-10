@@ -132,7 +132,7 @@ def test_area_missing_in_one_report():
     ]
     state = parse_warnings(data, "0000001")
     assert state.summary == "レベル２大雨注意報"
-    assert state.problems == ["VPWW58: 市区町村 0000001 がありません"]
+    assert state.problems == []  # 載っていない報があるのは普通（内陸の高潮など）
 
 
 def test_area_missing_everywhere():

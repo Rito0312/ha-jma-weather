@@ -116,6 +116,9 @@ def _warning_area_schema(towns: list[tuple[str, str]], current: str | None) -> d
     """警報・注意報の市区町村（空なら警報・注意報のセンサーを作らない）."""
     if not towns:
         return {}
+    # 今の市区町村が一覧に無い（コードが変わった）ときは、選び直してもらう
+    if current not in {c for c, _ in towns}:
+        current = None
     key = vol.Optional(
         CONF_WARNING_AREA, description={"suggested_value": current} if current else None
     )
