@@ -123,8 +123,11 @@ class JmaWeather(SingleCoordinatorWeatherEntity[JmaCoordinator]):
 
     def _current(self) -> tuple[str | None, str]:
         hint, hint_source = self._forecast_hint()
-        if self._latest() is not None:
-            condition, how = current_condition(self._recent(), hint, self._sun_elevation())
+        analysis = self._data.analysis if self._data else None
+        if self._latest() is not None or analysis is not None:
+            condition, how = current_condition(
+                self._recent(), hint, self._sun_elevation(), analysis
+            )
             if how == "forecast":
                 how = hint_source
             if how != "none":
@@ -171,6 +174,8 @@ class JmaWeather(SingleCoordinatorWeatherEntity[JmaCoordinator]):
         data = self._data
         if self._latest() is not None or (data and data.forecast):
             sources.append("気象庁（府県天気予報・アメダス）")
+        if data and data.analysis:
+            sources.append("気象庁（推計気象分布）")
         if data and data.open_meteo:
             sources.append("Open-Meteo")
         return ", ".join(sources) or "気象庁"
@@ -190,6 +195,10 @@ class JmaWeather(SingleCoordinatorWeatherEntity[JmaCoordinator]):
             attrs["precipitation_10m"] = latest.precipitation_10m
             attrs["precipitation_1h"] = latest.precipitation_1h
             attrs["sunshine_10m"] = latest.sun_10m
+        if data and data.analysis_time:
+            attrs["analysis_time"] = data.analysis_time.astimezone(
+                dt_util.get_default_time_zone()
+            ).isoformat()
         if data and data.forecast:
             if data.forecast.report_time:
                 attrs["forecast_report_time"] = data.forecast.report_time.isoformat()

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 import math
 from typing import Any
+import zlib
 
 from .telops import TELOPS
 
@@ -356,12 +357,17 @@ def current_condition(
     recent: list[Observation],
     today_condition: str | None,
     sun_elevation: float | None,
+    analysis: str | None = None,
 ) -> tuple[str | None, str]:
     """今の天気と、その根拠.
 
     recent: 直近30分（3回分程度）の観測値、古い順
     today_condition: 今日の予報の天気（夜や日照が無い地点で使う）
     sun_elevation: 太陽の高度（度）
+    analysis: 推計気象分布の天気（新しいものだけ。無ければ None）
+
+    順番: アメダスの降水（10分ごとで速い）→ 推計気象分布（気象衛星・解析雨量。
+    アメダスで拾えない弱い雨や、夜の晴れ・くもりも分かる）→ アメダスの日照 → 予報
     """
     latest = recent[-1] if recent else None
     temp = latest.temperature if latest else None
@@ -379,6 +385,13 @@ def current_condition(
         return RAINY, "amedas_precipitation"
 
     night = sun_elevation is not None and sun_elevation < 0
+
+    if analysis is not None:
+        if analysis == SUNNY and night:
+            return CLEAR_NIGHT, "jma_analysis"
+        if analysis == RAINY and today_condition == LIGHTNING_RAINY:
+            return LIGHTNING_RAINY, "jma_analysis"
+        return analysis, "jma_analysis"
 
     sun = [o.sun_10m for o in recent if o.sun_10m is not None]
     if sun and sun_elevation is not None and sun_elevation >= MIN_SUN_ELEVATION:
@@ -726,3 +739,140 @@ def parse_target_times(data: Any) -> tuple[str, list[tuple[str, list[str]]]]:
 def utc_stamp(value: str) -> datetime:
     """targetTimes の時刻（UTC、YYYYmmddHHMMSS）."""
     return datetime.strptime(value, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+
+
+# ---- 推計気象分布（天気）: 気象衛星・解析雨量などから推計した今の天気（1km、1時間ごと） ----
+# https://www.jma.go.jp/bosai/suikei/ が読む地図タイル（PNG）。自宅の地点の色を読む
+
+# タイルは 512px。ズーム z の1辺のタイル数は 2^(z-1)（256px の地図より1段少ない）
+ANALYSIS_ZOOM = 10
+ANALYSIS_TILE = 512
+
+# 色 → 天気（気象庁の凡例と同じ順）。凡例の画像とタイルで少し違う色があるので両方
+ANALYSIS_COLORS = {
+    (255, 170, 0): SUNNY,         # 晴れ
+    (170, 170, 170): CLOUDY,      # くもり
+    (0, 65, 255): RAINY,          # 雨
+    (185, 235, 255): SNOWY_RAINY,  # 雨または雪（タイル）
+    (160, 210, 255): SNOWY_RAINY,  # 雨または雪（凡例）
+    (242, 242, 255): SNOWY,       # 雪
+}
+
+
+def analysis_tile_position(latitude: float, longitude: float, zoom: int = ANALYSIS_ZOOM):
+    """地点を含むタイル (x, y) と、タイルの中の画素 (px, py)."""
+    tiles = 2 ** (zoom - 1)
+    lat = math.radians(latitude)
+    fx = (longitude + 180.0) / 360.0 * tiles
+    fy = (1.0 - math.log(math.tan(lat) + 1.0 / math.cos(lat)) / math.pi) / 2.0 * tiles
+    x, y = int(fx), int(fy)
+    px = min(ANALYSIS_TILE - 1, int((fx - x) * ANALYSIS_TILE))
+    py = min(ANALYSIS_TILE - 1, int((fy - y) * ANALYSIS_TILE))
+    return x, y, px, py
+
+
+def png_palette_pixel(data: bytes, px: int, py: int) -> tuple[int, int, int] | None:
+    """パレット形式の PNG の1画素の色（透明なら None）.
+
+    推計気象分布のタイルはパレット形式（4bit）。必要な行までだけ展開する。
+    想定外の形式は ValueError。
+    """
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("PNG ではありません")
+    pos = 8
+    header = None
+    palette: list[tuple[int, int, int]] = []
+    alpha: list[int] = []
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        body = data[pos + 8:pos + 8 + length]
+        if len(body) != length:
+            raise ValueError("PNG が途中で切れています")
+        pos += 12 + length
+        if kind == b"IHDR":
+            header = body
+        elif kind == b"PLTE":
+            palette = [tuple(body[i:i + 3]) for i in range(0, len(body) - 2, 3)]
+        elif kind == b"tRNS":
+            alpha = list(body)
+        elif kind == b"IDAT":
+            idat += body
+        elif kind == b"IEND":
+            break
+    if header is None or len(header) != 13:
+        raise ValueError("PNG のヘッダがありません")
+    width = int.from_bytes(header[0:4], "big")
+    height = int.from_bytes(header[4:8], "big")
+    depth, color_type, interlace = header[8], header[9], header[12]
+    if color_type != 3 or interlace != 0 or depth not in (1, 2, 4, 8) or not palette:
+        raise ValueError(f"想定外の PNG（色の形式 {color_type}、ビット数 {depth}、インターレース {interlace}）")
+    if not (0 <= px < width and 0 <= py < height):
+        raise ValueError("画素がタイルの外です")
+    stride = (width * depth + 7) // 8
+    decomp = zlib.decompressobj()
+    need = (py + 1) * (stride + 1)
+    raw = decomp.decompress(bytes(idat), need)
+    if len(raw) < need:
+        raise ValueError("PNG のデータが足りません")
+    prev = bytearray(stride)
+    line = bytearray(stride)
+    for row in range(py + 1):
+        start = row * (stride + 1)
+        kind = raw[start]
+        line = bytearray(raw[start + 1:start + 1 + stride])
+        if kind == 1:
+            for i in range(1, stride):
+                line[i] = (line[i] + line[i - 1]) & 0xFF
+        elif kind == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 0xFF
+        elif kind == 3:
+            for i in range(stride):
+                left = line[i - 1] if i else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif kind == 4:
+            for i in range(stride):
+                a = line[i - 1] if i else 0
+                b = prev[i]
+                c = prev[i - 1] if i else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                line[i] = (line[i] + pred) & 0xFF
+        elif kind != 0:
+            raise ValueError(f"想定外の PNG のフィルタ {kind}")
+        prev = line
+    bit = px * depth
+    index = (line[bit // 8] >> (8 - depth - bit % 8)) & ((1 << depth) - 1)
+    if index >= len(palette):
+        raise ValueError("パレットの範囲外の色です")
+    if index < len(alpha) and alpha[index] == 0:
+        return None
+    return palette[index]
+
+
+def analysis_condition(color: tuple[int, int, int] | None) -> str | None:
+    """タイルの色 → 天気. 透明（データなし）は None. 知らない色は ValueError."""
+    if color is None:
+        return None
+    condition = ANALYSIS_COLORS.get(tuple(color))
+    if condition is None:
+        raise ValueError(f"知らない色 {tuple(color)}")
+    return condition
+
+
+def latest_analysis_time(data: Any) -> tuple[str, str]:
+    """推計気象分布の targetTimes から、天気（wthr）がある最新の (basetime, validtime)."""
+    if not isinstance(data, list):
+        raise ValueError("targetTimes: unexpected format")
+    rows = [
+        r for r in data
+        if isinstance(r, dict) and isinstance(r.get("validtime"), str)
+        and isinstance(r.get("basetime"), str) and "wthr" in (r.get("elements") or [])
+    ]
+    if not rows:
+        raise ValueError("targetTimes: 天気の時刻がありません")
+    row = max(rows, key=lambda r: r["validtime"])
+    return row["basetime"], row["validtime"]

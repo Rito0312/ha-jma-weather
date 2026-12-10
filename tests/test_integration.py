@@ -161,8 +161,20 @@ def api():
         mock.grid_times.return_value = GRID_TIMES
         mock.grid_layer.side_effect = grid_layer
         mock.warnings.return_value = load("warning_r8_016000.json")
+        # 推計気象分布: 既定は古い時刻（90分より前）なので使われない。新しいものは各テストで
+        mock.analysis_times.return_value = analysis_times(ANALYSIS_STALE)
+        mock.analysis_tile.return_value = (FIXTURES / "analysis_wthr_10_457_188.png").read_bytes()
         cls.return_value = mock
         yield mock
+
+
+# 推計気象分布の時刻（UTC）。NOW は 03:35 UTC
+ANALYSIS_FRESH = "20261117030000"
+ANALYSIS_STALE = "20261117010000"
+
+
+def analysis_times(validtime):
+    return [{"basetime": validtime, "validtime": validtime, "elements": ["temp", "wthr", "suns1h"]}]
 
 
 def entry(**options):
@@ -714,3 +726,80 @@ async def test_options_flow_works_without_area_table(hass: HomeAssistant, setup_
         await hass.async_block_till_done()
     assert e.options[CONF_STATION] == "14121"
     assert e.options[CONF_WARNING_AREA] == "0110000"
+
+
+# ---- 推計気象分布 ----
+
+@pytest.mark.freeze_time(NOW)
+async def test_analysis_used_for_current_condition(hass: HomeAssistant, setup_home, api):
+    api.analysis_times.return_value = analysis_times(ANALYSIS_FRESH)
+    await _setup(hass, entry())
+    st = hass.states.get(_entity_id(hass))
+    # 雨が止んでいれば、日照より先に推計気象分布（札幌付近のタイルはくもり）
+    if st.attributes["condition_source"] != "amedas_precipitation":
+        assert st.attributes["condition_source"] == "jma_analysis"
+        assert st.state == "cloudy"
+    assert st.attributes["analysis_time"] == "2026-11-17T12:00:00+09:00"
+    api.analysis_tile.assert_awaited_once_with(ANALYSIS_FRESH, ANALYSIS_FRESH, 10, 457, 188)
+    assert st.attributes["problems"] == []
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_analysis_when_no_rain(hass: HomeAssistant, setup_home, api):
+    api.observations.return_value = [o for o in observations() if o.precipitation_10m in (0, None)]
+    api.analysis_times.return_value = analysis_times(ANALYSIS_FRESH)
+    await _setup(hass, entry())
+    st = hass.states.get(_entity_id(hass))
+    assert st.attributes["condition_source"] == "jma_analysis"
+    assert st.state == "cloudy"
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_analysis_stale_falls_back(hass: HomeAssistant, setup_home, api):
+    await _setup(hass, entry())
+    st = hass.states.get(_entity_id(hass))
+    assert st.attributes["condition_source"] != "jma_analysis"
+    assert "analysis_time" not in st.attributes
+    assert st.attributes["problems"] == []
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_analysis_down_falls_back(hass: HomeAssistant, setup_home, api, caplog):
+    api.analysis_times.side_effect = JmaError("down")
+    await _setup(hass, entry())
+    st = hass.states.get(_entity_id(hass))
+    assert st.attributes["condition_source"] != "jma_analysis"
+    assert any("推計気象分布" in p for p in st.attributes["problems"])
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_analysis_bad_tile(hass: HomeAssistant, setup_home, api):
+    api.analysis_times.return_value = analysis_times(ANALYSIS_FRESH)
+    api.analysis_tile.return_value = b"broken"
+    await _setup(hass, entry())
+    st = hass.states.get(_entity_id(hass))
+    assert st.state not in ("unavailable", "unknown")
+    assert st.attributes["condition_source"] != "jma_analysis"
+    assert any("推計気象分布: 読み取れません" in p for p in st.attributes["problems"])
+
+
+async def test_analysis_tile_fetched_once_per_time(hass: HomeAssistant, setup_home, api, freezer):
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    freezer.move_to(NOW)
+    api.analysis_times.return_value = analysis_times(ANALYSIS_FRESH)
+    await _setup(hass, entry())
+    assert api.analysis_tile.await_count == 1
+    for _ in range(4):  # 20分: 時刻は同じなのでタイルは取り直さない
+        freezer.tick(timedelta(minutes=5))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+    assert api.analysis_tile.await_count == 1
+    assert api.analysis_times.await_count == 3  # 10分ごとに時刻を確認
+    api.analysis_times.return_value = analysis_times("20261117040000")
+    for _ in range(2):
+        freezer.tick(timedelta(minutes=5))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+    assert api.analysis_tile.await_count == 2

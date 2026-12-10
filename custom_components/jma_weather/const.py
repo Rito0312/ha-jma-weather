@@ -25,6 +25,11 @@ URL_OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
 URL_GRID_TIMES = f"{BASE}/jmatile/data/wdist/targetTimes.json"
 # 警報・注意報（2026年5月29日からの体系）。旧 warning/data/warning/ は 2026-05-28 で止まっている
 URL_WARNING = BASE + "/warning/data/r8/{office}.json"
+# 推計気象分布（今の天気の推計、1km・1時間ごと）
+URL_ANALYSIS_TIMES = f"{BASE}/jmatile/data/suikeikishou/targetTimes.json"
+URL_ANALYSIS_TILE = (
+    BASE + "/jmatile/data/suikeikishou/{basetime}/none/{validtime}/surf/wthr/{z}/{x}/{y}.png"
+)
 URL_GRID = BASE + "/jmatile/data/wdist/{basetime}/none/{validtime}/surf/{element}/data.geojson"
 
 UPDATE_INTERVAL = timedelta(minutes=5)
@@ -32,6 +37,10 @@ FORECAST_INTERVAL = timedelta(minutes=30)
 OPEN_METEO_INTERVAL = timedelta(minutes=30)
 # 天気分布予報の発表（5・11・17時）を確認する間隔
 GRID_INTERVAL = timedelta(minutes=15)
+# 推計気象分布の新しい時刻を確認する間隔（毎正時の分が約20分後に出る）
+ANALYSIS_INTERVAL = timedelta(minutes=10)
+# 推計気象分布がこれより古ければ使わない
+ANALYSIS_MAX_AGE = timedelta(minutes=90)
 # 観測がこれより古ければ使わない
 OBSERVATION_MAX_AGE = timedelta(hours=2)
 # 予報・Open-Meteo の取得に失敗しても、これより新しければ前回の値を使う

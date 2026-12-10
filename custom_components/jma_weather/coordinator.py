@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import logging
+import zlib
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -20,6 +21,8 @@ from .const import (
     DOMAIN,
     FORECAST_INTERVAL,
     FORECAST_MAX_AGE,
+    ANALYSIS_INTERVAL,
+    ANALYSIS_MAX_AGE,
     GRID_INTERVAL,
     OBSERVATION_MAX_AGE,
     OPEN_METEO_INTERVAL,
@@ -27,6 +30,11 @@ from .const import (
     WARNING_MAX_AGE,
 )
 from .parse import (
+    ANALYSIS_ZOOM,
+    analysis_condition,
+    analysis_tile_position,
+    latest_analysis_time,
+    png_palette_pixel,
     GRID_CONDITIONS,
     Forecast,
     GridForecast,
@@ -48,6 +56,7 @@ SOURCE_AMEDAS = "アメダス"
 SOURCE_FORECAST = "気象庁の天気予報"
 SOURCE_OPEN_METEO = "Open-Meteo"
 SOURCE_GRID = "天気分布予報"
+SOURCE_ANALYSIS = "推計気象分布"
 SOURCE_WARNING = "警報・注意報"
 SOURCE_WARNING_DATA = "警報・注意報のデータ"
 
@@ -70,6 +79,9 @@ class JmaData:
     forecast: Forecast | None
     open_meteo: OpenMeteo | None
     grid: GridForecast | None = None
+    # 推計気象分布の今の天気（新しいものだけ）と、その時刻
+    analysis: str | None = None
+    analysis_time: datetime | None = None
     # 警報・注意報（市区町村を設定していなければ None）
     warnings: WarningState | None = None
     problems: list[str] = field(default_factory=list)
@@ -95,6 +107,9 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         self._grid: GridForecast | None = None
         self._grid_checked: datetime | None = None
         self._warnings: WarningState | None = None
+        self._analysis: str | None = None
+        self._analysis_time: datetime | None = None
+        self._analysis_checked: datetime | None = None
         self._warnings_at: datetime | None = None
         self._failing: dict[str, str] = {}
 
@@ -221,6 +236,38 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         )
         self._recovered(SOURCE_GRID)
 
+    async def _update_analysis(self) -> None:
+        lat, lon = self.hass.config.latitude, self.hass.config.longitude
+        try:
+            basetime, validtime = latest_analysis_time(await self.api.analysis_times())
+        except JmaError as err:
+            self._problem(SOURCE_ANALYSIS, f"取得に失敗しました（{err}）")
+            return
+        except (ValueError, TypeError) as err:
+            self._problem(SOURCE_ANALYSIS, f"読み取れません（データの形式が変わった可能性: {err}）")
+            return
+        when = utc_stamp(validtime)
+        if self._analysis_time == when:
+            return  # 新しい時刻は無い
+        x, y, px, py = analysis_tile_position(lat, lon)
+        try:
+            body = await self.api.analysis_tile(basetime, validtime, ANALYSIS_ZOOM, x, y)
+            color = await self.hass.async_add_executor_job(png_palette_pixel, body, px, py)
+            condition = analysis_condition(color)
+        except JmaError as err:
+            self._problem(SOURCE_ANALYSIS, f"取得に失敗しました（{err}）")
+            return
+        except (ValueError, TypeError, IndexError, zlib.error) as err:
+            self._problem(SOURCE_ANALYSIS, f"読み取れません（データの形式が変わった可能性: {err}）")
+            return
+        if condition is None:
+            # 透明＝地点が範囲外（海上など）か、データが無い
+            self._problem(SOURCE_ANALYSIS, "地点の天気がありません（範囲外、またはデータなし）")
+            return
+        self._analysis = condition
+        self._analysis_time = when
+        self._recovered(SOURCE_ANALYSIS)
+
     async def _update_warnings(self, office: str, area: str) -> None:
         try:
             raw = await self.api.warnings(office)
@@ -261,6 +308,9 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         warning_area = s.get(CONF_WARNING_AREA)
         if warning_area:
             await self._update_warnings(s[CONF_OFFICE], warning_area)
+        if self._analysis_checked is None or now - self._analysis_checked >= ANALYSIS_INTERVAL:
+            self._analysis_checked = now
+            await self._update_analysis()
         if self._grid_checked is None or now - self._grid_checked >= GRID_INTERVAL:
             self._grid_checked = now
             await self._update_grid()
@@ -272,6 +322,11 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         om = self._om if self._om_at and now - self._om_at <= FORECAST_MAX_AGE else None
         # 天気分布予報は発表から24時間（最後の予報時刻まで）使う
         grid = self._grid if self._grid and now - self._grid.basetime <= timedelta(hours=24) else None
+
+        # 推計気象分布は1時間ごと。90分より古ければ使わない（今の天気としては古すぎる）
+        fresh = self._analysis_time is not None and now - self._analysis_time <= ANALYSIS_MAX_AGE
+        analysis = self._analysis if fresh else None
+        analysis_time = self._analysis_time if fresh else None
 
         # 警報・注意報は古いものを出し続けると危ないので、取れない状態が30分続いたら使わない
         warnings = self._warnings if (
@@ -290,5 +345,7 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
             open_meteo=om,
             grid=grid,
             warnings=warnings,
+            analysis=analysis,
+            analysis_time=analysis_time,
             problems=[f"{k}: {v}" for k, v in self._failing.items()],
         )

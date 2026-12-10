@@ -11,6 +11,8 @@ import aiohttp
 
 from .const import (
     REQUEST_TIMEOUT,
+    URL_ANALYSIS_TILE,
+    URL_ANALYSIS_TIMES,
     URL_AMEDAS_LATEST,
     URL_AMEDAS_POINT,
     URL_AMEDAS_TABLE,
@@ -155,6 +157,17 @@ class JmaApi:
         for obs in observations:
             obs.time = obs.time.replace(tzinfo=_JST)
         return observations
+
+    async def analysis_times(self) -> Any:
+        """推計気象分布の時刻の一覧."""
+        return await self._get(URL_ANALYSIS_TIMES)
+
+    async def analysis_tile(self, basetime: str, validtime: str, z: int, x: int, y: int) -> bytes:
+        """推計気象分布（天気）のタイル1枚（PNG、数KB）."""
+        return await self._get_bytes(
+            URL_ANALYSIS_TILE.format(basetime=basetime, validtime=validtime, z=z, x=x, y=y),
+            max_bytes=1024 * 1024,
+        )
 
     async def grid_times(self) -> Any:
         return await self._get(URL_GRID_TIMES)
