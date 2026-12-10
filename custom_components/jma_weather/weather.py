@@ -8,6 +8,9 @@ from __future__ import annotations
 from datetime import datetime, time, timedelta
 from typing import Any
 
+from astral import Observer
+from astral.sun import elevation as solar_elevation
+
 from homeassistant.components.weather import (
     Forecast as HAForecast,
     SingleCoordinatorWeatherEntity,
@@ -18,7 +21,6 @@ from homeassistant.const import UnitOfPrecipitationDepth, UnitOfSpeed, UnitOfTem
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.sun import get_astral_location
 from homeassistant.util import dt as dt_util
 
 from .const import CONF_TEMP_SOURCE, DOMAIN, TEMP_SOURCE_OPEN_METEO
@@ -111,9 +113,11 @@ class JmaWeather(SingleCoordinatorWeatherEntity[JmaCoordinator]):
         return None, "none"
 
     def _sun_elevation(self) -> float | None:
+        # HA の get_astral_location は 2027.7 で廃止されるので、astral を直接使う
         try:
-            location, elevation = get_astral_location(self.hass)
-            return float(location.solar_elevation(dt_util.utcnow(), elevation))
+            config = self.hass.config
+            observer = Observer(config.latitude, config.longitude, config.elevation or 0)
+            return float(solar_elevation(observer, dt_util.utcnow()))
         except Exception:  # noqa: BLE001 - 太陽の計算に失敗しても天気は出す
             return None
 

@@ -18,6 +18,8 @@ from custom_components.jma_weather.const import (
     CONF_STATION,
     CONF_TEMP_SOURCE,
     CONF_TEMP_STATION,
+    CONF_WARNING_AREA,
+    CONF_WARNING_AREA_NAME,
     DOMAIN,
 )
 from custom_components.jma_weather.parse import parse_amedas_point
@@ -120,7 +122,21 @@ AREA_TABLE = {
     "offices": {
         "016000": {"name": "石狩・空知・後志地方"},
         "270000": {"name": "大阪府"},
-    }
+    },
+    # 市区町村（class20）→ class15 → class10 → 府県
+    "class10s": {
+        "016010": {"name": "石狩地方", "parent": "016000"},
+        "270001": {"name": "大阪府", "parent": "270000"},
+    },
+    "class15s": {
+        "016011": {"name": "札幌地方", "parent": "016010"},
+        "270011": {"name": "大阪市", "parent": "270001"},
+    },
+    "class20s": {
+        "0110000": {"name": "札幌市", "parent": "016011"},
+        "0121700": {"name": "江別市", "parent": "016011"},
+        "2710000": {"name": "大阪市", "parent": "270011"},
+    },
 }
 AMEDAS_TABLE = {
     # 自宅（札幌付近に設定）から近い順: 札幌 → 石狩。雨量だけの地点は候補に出ない
@@ -144,6 +160,7 @@ def api():
         mock.open_meteo.return_value = OM
         mock.grid_times.return_value = GRID_TIMES
         mock.grid_layer.side_effect = grid_layer
+        mock.warnings.return_value = load("warning_r8_016000.json")
         cls.return_value = mock
         yield mock
 
@@ -371,7 +388,10 @@ async def test_config_flow(hass: HomeAssistant, setup_home):
             assert result["type"] is FlowResultType.CREATE_ENTRY
             assert result["title"] == "空知地方・石狩"
             assert result["data"] == {CONF_OFFICE: "016000", CONF_AREA: "016020", CONF_STATION: "14121"}
-            assert result["options"] == {CONF_TEMP_SOURCE: "jma", CONF_TEMP_STATION: "15356"}
+            assert result["options"] == {
+                CONF_TEMP_SOURCE: "jma", CONF_TEMP_STATION: "15356",
+                CONF_WARNING_AREA: None, CONF_WARNING_AREA_NAME: None,
+            }
 
             # 同じ地域・地点は二重に登録しない
             result = await hass.config_entries.flow.async_init(
@@ -507,3 +527,158 @@ async def test_grid_fetched_once_per_issue(hass: HomeAssistant, setup_home, api,
         await hass.async_block_till_done()
     assert api.grid_times.await_count == 2  # 15分ごとに発表を確認
     assert api.grid_layer.await_count == layers  # 同じ発表は取り直さない
+
+
+# ---- 気象警報・注意報 ----
+
+def _sensor(hass, key):
+    from homeassistant.helpers import entity_registry as er
+
+    reg = er.async_get(hass)
+    entity_id = next(
+        e.entity_id for e in reg.entities.values() if e.unique_id.endswith(f"_{key}")
+    )
+    return hass.states.get(entity_id)
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_warning_sensors(hass: HomeAssistant, setup_home, api):
+    await _setup(hass, entry(warning_area="0110000", warning_area_name="札幌市"))
+    api.warnings.assert_awaited_with("016000")
+    level = _sensor(hass, "warning_level")
+    assert level.state == "2"
+    assert level.attributes["kind"] == "注意報"
+    text = _sensor(hass, "warnings")
+    assert text.state == "着雪注意報"
+    assert text.attributes["area_name"] == "札幌市"
+    assert text.attributes["warnings"] == []
+    assert text.attributes["advisories"] == ["着雪注意報"]
+    assert text.attributes["codes"] == ["26"]
+    assert text.attributes["report_time"] == "2026-12-11T04:06:00+09:00"
+    assert text.attributes["items"][0]["report_type"] == "VPWW61"
+    # 天気には影響しない
+    assert hass.states.get(_entity_id(hass)).attributes["problems"] == []
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_no_warning_area_no_sensors(hass: HomeAssistant, setup_home, api):
+    await _setup(hass, entry())
+    assert hass.states.async_all("sensor") == []
+    api.warnings.assert_not_awaited()
+
+
+async def test_warning_down_keeps_then_unavailable(hass: HomeAssistant, setup_home, api, freezer, caplog):
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    freezer.move_to(NOW)
+    await _setup(hass, entry(warning_area="0110000"))
+    assert _sensor(hass, "warnings").state == "着雪注意報"
+    api.warnings.side_effect = JmaError("down")
+    # 30分までは前回の値
+    for _ in range(5):
+        freezer.tick(timedelta(minutes=5))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+    assert _sensor(hass, "warnings").state == "着雪注意報"
+    # それより後は不明（古い警報を出し続けない）
+    for _ in range(2):
+        freezer.tick(timedelta(minutes=5))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+    assert _sensor(hass, "warnings").state == "unavailable"
+    assert _sensor(hass, "warning_level").state == "unavailable"
+    assert any("警報・注意報" in p for p in hass.states.get(_entity_id(hass)).attributes["problems"])
+    warned = [r for r in caplog.records
+              if r.levelname == "WARNING" and "警報・注意報: 取得に失敗" in r.getMessage()]
+    assert len(warned) == 1  # 失敗が続いても WARNING は1回だけ
+    # 回復
+    api.warnings.side_effect = None
+    freezer.tick(timedelta(minutes=5))
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    assert _sensor(hass, "warnings").state == "着雪注意報"
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_warning_area_not_found(hass: HomeAssistant, setup_home, api, caplog):
+    await _setup(hass, entry(warning_area="9999999"))
+    assert _sensor(hass, "warnings").state == "unavailable"
+    assert "市区町村コードが変わった可能性" in caplog.text
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_options_flow_warning_area(hass: HomeAssistant, setup_home, api):
+    e = entry()
+    await _setup(hass, e)
+    with patch("custom_components.jma_weather.config_flow.JmaApi") as cls:
+        mock = AsyncMock()
+        mock.forecast.return_value = load("forecast_016000.json")
+        mock.amedas_table.return_value = AMEDAS_TABLE
+        mock.area_table.return_value = AREA_TABLE
+        cls.return_value = mock
+        result = await hass.config_entries.options.async_init(e.entry_id)
+        key = next(k for k in result["data_schema"].schema if k == CONF_WARNING_AREA)
+        # この府県の市区町村だけ
+        assert [o["value"] for o in result["data_schema"].schema[key].config["options"]] == [
+            "0110000", "0121700"
+        ]
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {CONF_STATION: "14163", CONF_TEMP_SOURCE: "open_meteo", CONF_TEMP_STATION: "15356",
+             CONF_WARNING_AREA: "0121700"},
+        )
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        await hass.async_block_till_done()
+    assert e.options[CONF_WARNING_AREA] == "0121700"
+    assert e.options[CONF_WARNING_AREA_NAME] == "江別市"
+    # 再読み込みでセンサーができる
+    assert _sensor(hass, "warnings").state == "着雪注意報"
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_options_flow_keeps_area_when_list_missing(hass: HomeAssistant, setup_home, api):
+    e = entry(warning_area="0110000", warning_area_name="札幌市")
+    await _setup(hass, e)
+    with patch("custom_components.jma_weather.config_flow.JmaApi") as cls:
+        mock = AsyncMock()
+        mock.forecast.return_value = load("forecast_016000.json")
+        mock.amedas_table.return_value = AMEDAS_TABLE
+        mock.area_table.return_value = {"offices": {}}  # 市区町村が読めない
+        cls.return_value = mock
+        result = await hass.config_entries.options.async_init(e.entry_id)
+        assert CONF_WARNING_AREA not in result["data_schema"].schema
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {CONF_STATION: "14121", CONF_TEMP_SOURCE: "open_meteo", CONF_TEMP_STATION: "15356"},
+        )
+        await hass.async_block_till_done()
+    assert e.options[CONF_WARNING_AREA] == "0110000"
+    assert e.options[CONF_WARNING_AREA_NAME] == "札幌市"
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_clearing_area_removes_sensors(hass: HomeAssistant, setup_home, api):
+    from homeassistant.helpers import entity_registry as er
+
+    e = entry(warning_area="0110000")
+    await _setup(hass, e)
+    assert len(hass.states.async_all("sensor")) == 2
+    hass.config_entries.async_update_entry(e, options={**e.options, CONF_WARNING_AREA: None})
+    await hass.async_block_till_done()
+    reg = er.async_get(hass)
+    assert not [x for x in reg.entities.values() if x.platform == DOMAIN and x.domain == "sensor"]
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_long_state_is_truncated(hass: HomeAssistant, setup_home, api):
+    kinds = [{"code": c, "status": "発表", "additions": ["とても長い付加事項" * 3]}
+             for c in ["14", "17", "20", "21", "22", "23", "24", "25", "26", "15", "16", "12", "13"]]
+    api.warnings.return_value = [{
+        "dataTypeCode": "VPWW61", "reportDatetime": "2026-11-17T10:00:00+09:00",
+        "warning": {"class20Items": [{"areaCode": "0110000", "kinds": kinds}]},
+    }]
+    await _setup(hass, entry(warning_area="0110000"))
+    st = _sensor(hass, "warnings")
+    assert len(st.state) == 255 and st.state.endswith("…")
+    assert len(st.attributes["items"]) == len(kinds)

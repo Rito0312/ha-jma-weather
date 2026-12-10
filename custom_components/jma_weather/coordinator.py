@@ -1,4 +1,4 @@
-"""取得の調整（アメダス5分ごと、気象庁の予報30分ごと、Open-Meteo 30分ごと）."""
+"""取得の調整（アメダス・警報5分ごと、気象庁の予報30分ごと、Open-Meteo 30分ごと）."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -16,6 +16,7 @@ from .const import (
     CONF_OFFICE,
     CONF_STATION,
     CONF_TEMP_STATION,
+    CONF_WARNING_AREA,
     DOMAIN,
     FORECAST_INTERVAL,
     FORECAST_MAX_AGE,
@@ -23,6 +24,7 @@ from .const import (
     OBSERVATION_MAX_AGE,
     OPEN_METEO_INTERVAL,
     UPDATE_INTERVAL,
+    WARNING_MAX_AGE,
 )
 from .parse import (
     GRID_CONDITIONS,
@@ -38,6 +40,7 @@ from .parse import (
     parse_target_times,
     utc_stamp,
 )
+from .warnings import WarningFormatError, WarningState, parse_warnings
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +48,8 @@ SOURCE_AMEDAS = "アメダス"
 SOURCE_FORECAST = "気象庁の天気予報"
 SOURCE_OPEN_METEO = "Open-Meteo"
 SOURCE_GRID = "天気分布予報"
+SOURCE_WARNING = "警報・注意報"
+SOURCE_WARNING_DATA = "警報・注意報のデータ"
 
 # 天気分布予報の要素 → 読み方
 _GRID_LEVEL = ("wm", "r3")
@@ -65,6 +70,8 @@ class JmaData:
     forecast: Forecast | None
     open_meteo: OpenMeteo | None
     grid: GridForecast | None = None
+    # 警報・注意報（市区町村を設定していなければ None）
+    warnings: WarningState | None = None
     problems: list[str] = field(default_factory=list)
 
 
@@ -87,6 +94,8 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         self._om_at: datetime | None = None
         self._grid: GridForecast | None = None
         self._grid_checked: datetime | None = None
+        self._warnings: WarningState | None = None
+        self._warnings_at: datetime | None = None
         self._failing: dict[str, str] = {}
 
     @property
@@ -212,6 +221,28 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         )
         self._recovered(SOURCE_GRID)
 
+    async def _update_warnings(self, office: str, area: str) -> None:
+        try:
+            raw = await self.api.warnings(office)
+        except JmaError as err:
+            self._problem(SOURCE_WARNING, f"取得に失敗しました（{err}）")
+            return
+        try:
+            state = parse_warnings(raw, area)
+        except (WarningFormatError, TypeError, AttributeError) as err:
+            self._problem(
+                SOURCE_WARNING, f"読み取れません（データの形式・市区町村コードが変わった可能性: {err}）"
+            )
+            return
+        self._warnings = state
+        self._warnings_at = dt_util.utcnow()
+        self._recovered(SOURCE_WARNING)
+        # 一部の報に市区町村が無い・不明なコードなど（警報の判断はできている）
+        if state.problems:
+            self._problem(SOURCE_WARNING_DATA, "；".join(state.problems))
+        else:
+            self._recovered(SOURCE_WARNING_DATA)
+
     async def _async_update_data(self) -> JmaData:
         now = dt_util.utcnow()
         s = self.settings
@@ -222,6 +253,9 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
             await self._update_forecast(s[CONF_OFFICE], s[CONF_AREA], s.get(CONF_TEMP_STATION))
         if self._om_at is None or now - self._om_at >= OPEN_METEO_INTERVAL:
             await self._update_open_meteo()
+        warning_area = s.get(CONF_WARNING_AREA)
+        if warning_area:
+            await self._update_warnings(s[CONF_OFFICE], warning_area)
         if self._grid_checked is None or now - self._grid_checked >= GRID_INTERVAL:
             self._grid_checked = now
             await self._update_grid()
@@ -234,6 +268,15 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         # 天気分布予報は発表から24時間（最後の予報時刻まで）使う
         grid = self._grid if self._grid and now - self._grid.basetime <= timedelta(hours=24) else None
 
+        # 警報・注意報は古いものを出し続けると危ないので、取れない状態が30分続いたら使わない
+        warnings = self._warnings if (
+            warning_area
+            and self._warnings
+            and self._warnings.area_code == warning_area
+            and self._warnings_at
+            and now - self._warnings_at <= WARNING_MAX_AGE
+        ) else None
+
         if not any(o.temperature is not None for o in observations) and forecast is None and om is None:
             raise UpdateFailed("アメダス・気象庁の天気予報・Open-Meteo のどれも取得できません")
         return JmaData(
@@ -241,5 +284,6 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
             forecast=forecast,
             open_meteo=om,
             grid=grid,
+            warnings=warnings,
             problems=[f"{k}: {v}" for k, v in self._failing.items()],
         )

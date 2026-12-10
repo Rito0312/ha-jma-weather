@@ -10,12 +10,13 @@
       },
       "details": {
         "title": "Area and station",
-        "description": "Current temperature, humidity and wind come from AMeDAS; condition and precipitation probability come from the JMA forecast.",
+        "description": "Current temperature, humidity and wind come from AMeDAS; condition and precipitation probability come from the JMA forecast. If you choose a municipality, sensors for its JMA warnings and advisories are added.",
         "data": {
           "area": "Forecast area",
           "station": "AMeDAS station (current observations)",
           "temp_source": "Forecast high/low temperatures",
-          "temp_station": "JMA temperature forecast point"
+          "temp_station": "JMA temperature forecast point",
+          "warning_area": "Municipality for warnings/advisories (leave empty to skip)"
         }
       }
     },
@@ -35,7 +36,8 @@
         "data": {
           "station": "AMeDAS station (current observations)",
           "temp_source": "Forecast high/low temperatures",
-          "temp_station": "JMA temperature forecast point"
+          "temp_station": "JMA temperature forecast point",
+          "warning_area": "Municipality for warnings/advisories (leave empty to skip)"
         }
       }
     },
@@ -48,6 +50,16 @@
       "options": {
         "open_meteo": "Open-Meteo (home location)",
         "jma": "JMA (forecast point)"
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "warning_level": {
+        "name": "Warning level"
+      },
+      "warnings": {
+        "name": "Warnings and advisories"
       }
     }
   }

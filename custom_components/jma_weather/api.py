@@ -19,6 +19,7 @@ from .const import (
     URL_GRID,
     URL_GRID_TIMES,
     URL_OPEN_METEO,
+    URL_WARNING,
 )
 from .parse import Observation, parse_amedas_point, point_file_names
 
@@ -120,6 +121,10 @@ class JmaApi:
         if not isinstance(data, list) or not data:
             raise JmaError(f"forecast {office}: unexpected format")
         return data
+
+    async def warnings(self, office: str) -> Any:
+        """府県の警報・注意報（r8 形式）. 読むのは warnings.parse_warnings."""
+        return await self._get(URL_WARNING.format(office=office))
 
     async def observations(self, station: str) -> list[Observation]:
         """最新の観測時刻を含む直近の観測値（古い順）."""

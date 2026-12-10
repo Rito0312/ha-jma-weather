@@ -23,11 +23,14 @@ from .const import (
     CONF_STATION,
     CONF_TEMP_SOURCE,
     CONF_TEMP_STATION,
+    CONF_WARNING_AREA,
+    CONF_WARNING_AREA_NAME,
     DOMAIN,
     TEMP_SOURCE_JMA,
     TEMP_SOURCE_OPEN_METEO,
 )
 from .parse import forecast_areas, temperature_stations
+from .warnings import municipalities
 
 # 候補に出すアメダス地点の数（近い順）
 _STATION_CHOICES = 20
@@ -86,12 +89,41 @@ def _temp_source_selector() -> SelectSelector:
 
 async def _details(
     hass: HomeAssistant, office: str
-) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str, float]]]:
+) -> tuple[
+    list[tuple[str, str]],
+    list[tuple[str, str]],
+    list[tuple[str, str, float]],
+    list[tuple[str, str]],
+]:
     api = JmaApi(async_get_clientsession(hass))
     forecast = await api.forecast(office)
     table = await api.amedas_table()
     stations = nearest_stations(table, hass.config.latitude, hass.config.longitude)
-    return forecast_areas(forecast), temperature_stations(forecast), stations[:_STATION_CHOICES]
+    towns = municipalities(await api.area_table(), office)
+    return (
+        forecast_areas(forecast),
+        temperature_stations(forecast),
+        stations[:_STATION_CHOICES],
+        towns,
+    )
+
+
+def _warning_area_schema(towns: list[tuple[str, str]], current: str | None) -> dict:
+    """警報・注意報の市区町村（空なら警報・注意報のセンサーを作らない）."""
+    if not towns:
+        return {}
+    key = vol.Optional(
+        CONF_WARNING_AREA, description={"suggested_value": current} if current else None
+    )
+    return {key: _select([SelectOptionDict(value=c, label=n) for c, n in towns])}
+
+
+def _warning_options(user_input: dict, towns: list[tuple[str, str]]) -> dict:
+    area = user_input.get(CONF_WARNING_AREA) or None
+    return {
+        CONF_WARNING_AREA: area,
+        CONF_WARNING_AREA_NAME: dict(towns).get(area) if area else None,
+    }
 
 
 class JmaWeatherConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -102,6 +134,7 @@ class JmaWeatherConfigFlow(ConfigFlow, domain=DOMAIN):
         self._areas: list[tuple[str, str]] = []
         self._temp_stations: list[tuple[str, str]] = []
         self._stations: list[tuple[str, str, float]] = []
+        self._towns: list[tuple[str, str]] = []
 
     @staticmethod
     @callback
@@ -113,7 +146,7 @@ class JmaWeatherConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             self._office = user_input[CONF_OFFICE]
             try:
-                self._areas, self._temp_stations, self._stations = await _details(
+                self._areas, self._temp_stations, self._stations, self._towns = await _details(
                     self.hass, self._office
                 )
             except JmaError:
@@ -156,6 +189,7 @@ class JmaWeatherConfigFlow(ConfigFlow, domain=DOMAIN):
                 options={
                     CONF_TEMP_SOURCE: user_input[CONF_TEMP_SOURCE],
                     CONF_TEMP_STATION: user_input.get(CONF_TEMP_STATION),
+                    **_warning_options(user_input, self._towns),
                 },
             )
         schema = {
@@ -174,17 +208,32 @@ class JmaWeatherConfigFlow(ConfigFlow, domain=DOMAIN):
             schema[vol.Required(CONF_TEMP_STATION, default=self._temp_stations[0][0])] = _select(
                 [SelectOptionDict(value=c, label=n) for c, n in self._temp_stations]
             )
+        schema.update(_warning_area_schema(self._towns, None))
         return self.async_show_form(step_id="details", data_schema=vol.Schema(schema))
 
 
 class JmaWeatherOptionsFlow(OptionsFlow):
+    def __init__(self) -> None:
+        self._towns: list[tuple[str, str]] = []
+
     async def async_step_init(self, user_input: dict | None = None) -> ConfigFlowResult:
         entry = self.config_entry
         current = {**entry.data, **entry.options}
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            if self._towns:
+                # 一覧を出したときに取った市区町村の名前を使う
+                warning = _warning_options(user_input, self._towns)
+            else:
+                # 市区町村の一覧が取れず欄を出さなかったときは、今の設定を残す
+                warning = {
+                    CONF_WARNING_AREA: current.get(CONF_WARNING_AREA),
+                    CONF_WARNING_AREA_NAME: current.get(CONF_WARNING_AREA_NAME),
+                }
+            return self.async_create_entry(data={**user_input, **warning})
         try:
-            _, temp_stations, stations = await _details(self.hass, entry.data[CONF_OFFICE])
+            _, temp_stations, stations, self._towns = await _details(
+                self.hass, entry.data[CONF_OFFICE]
+            )
         except JmaError:
             return self.async_abort(reason="cannot_connect")
         station_options = [
@@ -205,4 +254,5 @@ class JmaWeatherOptionsFlow(OptionsFlow):
             schema[vol.Required(CONF_TEMP_STATION, default=default)] = _select(
                 [SelectOptionDict(value=c, label=n) for c, n in temp_stations]
             )
+        schema.update(_warning_area_schema(self._towns, current.get(CONF_WARNING_AREA)))
         return self.async_show_form(step_id="init", data_schema=vol.Schema(schema))

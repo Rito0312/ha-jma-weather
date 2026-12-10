@@ -8,6 +8,9 @@ CONF_AREA = "area"
 CONF_STATION = "station"
 CONF_TEMP_SOURCE = "temp_source"
 CONF_TEMP_STATION = "temp_station"
+# 警報・注意報を見る市区町村（class20 のコード）。空なら警報・注意報のセンサーを作らない
+CONF_WARNING_AREA = "warning_area"
+CONF_WARNING_AREA_NAME = "warning_area_name"
 
 TEMP_SOURCE_OPEN_METEO = "open_meteo"
 TEMP_SOURCE_JMA = "jma"
@@ -20,6 +23,8 @@ URL_AMEDAS_POINT = BASE + "/amedas/data/point/{station}/{name}.json"
 URL_FORECAST = BASE + "/forecast/data/forecast/{office}.json"
 URL_OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
 URL_GRID_TIMES = f"{BASE}/jmatile/data/wdist/targetTimes.json"
+# 警報・注意報（2026年5月29日からの体系）。旧 warning/data/warning/ は 2026-05-28 で止まっている
+URL_WARNING = BASE + "/warning/data/r8/{office}.json"
 URL_GRID = BASE + "/jmatile/data/wdist/{basetime}/none/{validtime}/surf/{element}/data.geojson"
 
 UPDATE_INTERVAL = timedelta(minutes=5)
@@ -31,4 +36,6 @@ GRID_INTERVAL = timedelta(minutes=15)
 OBSERVATION_MAX_AGE = timedelta(hours=2)
 # 予報・Open-Meteo の取得に失敗しても、これより新しければ前回の値を使う
 FORECAST_MAX_AGE = timedelta(hours=12)
+# 警報・注意報の取得に失敗しても、これより新しければ前回の値を使う
+WARNING_MAX_AGE = timedelta(minutes=30)
 REQUEST_TIMEOUT = 20
