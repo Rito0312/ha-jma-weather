@@ -10,7 +10,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-from custom_components.jma_weather.api import JmaError
+from custom_components.jma_weather.api import JmaApi, JmaError
 from custom_components.jma_weather.const import DOMAIN
 
 from test_integration import (  # noqa: F401 - api・setup_home は fixture
@@ -154,3 +154,17 @@ async def test_repair_issue_when_warnings_stop(hass: HomeAssistant, setup_home, 
     assert _issues(hass)
     await hass.config_entries.async_unload(e.entry_id)
     assert _issues(hass) == []
+
+
+async def test_home_position_is_rounded_for_open_meteo():
+    """外部（Open-Meteo）に送る自宅の座標は、小数3桁（約100m）に丸める."""
+    sent = {}
+    client = JmaApi(None)
+
+    async def fake(url, params=None, text=False):
+        sent.update(params)
+        return {}
+
+    with patch.object(client, "_get", fake):
+        await client.open_meteo(43.061234, 141.329876)
+    assert (sent["latitude"], sent["longitude"]) == ("43.061", "141.330")

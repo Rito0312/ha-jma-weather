@@ -198,8 +198,9 @@ class JmaApi:
         return await self._get(
             URL_OPEN_METEO,
             params={
-                "latitude": f"{latitude:.4f}",
-                "longitude": f"{longitude:.4f}",
+                # 家を特定できないよう、自宅の座標は約100mに丸めて送る（予報の格子は数km）
+                "latitude": f"{latitude:.3f}",
+                "longitude": f"{longitude:.3f}",
                 "current": OPEN_METEO_CURRENT,
                 "hourly": OPEN_METEO_HOURLY,
                 "daily": OPEN_METEO_DAILY,

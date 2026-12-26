@@ -17,6 +17,9 @@
 
 どの項目がどちらから来たかは属性で分かります（`observation_source`・`condition_source`・`daily_source`・`hourly_source`）。
 
+Open-Meteo には HA の自宅の座標を小数3桁（約100m）に丸めて送ります。気象庁には座標を送りません
+（府県・アメダスの地点・地図タイルの番号だけ）。
+
 外部ライブラリには依存しません（HA 同梱の aiohttp を使用）。API キーは不要です。
 
 ## 設定
