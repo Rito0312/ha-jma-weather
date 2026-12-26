@@ -11,6 +11,8 @@ CONF_TEMP_STATION = "temp_station"
 # 警報・注意報を見る市区町村（class20 のコード）。空なら警報・注意報のセンサーを作らない
 CONF_WARNING_AREA = "warning_area"
 CONF_WARNING_AREA_NAME = "warning_area_name"
+# 「修理」に出す問題: 警報・注意報が WARNING_MAX_AGE より長く取れていない
+ISSUE_WARNINGS = "warnings_unavailable"
 
 TEMP_SOURCE_OPEN_METEO = "open_meteo"
 TEMP_SOURCE_JMA = "jma"

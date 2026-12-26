@@ -9,6 +9,7 @@ import zlib
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -26,6 +27,7 @@ from .const import (
     ANALYSIS_MAX_AGE,
     GRID_INTERVAL,
     GRID_TIMEOUT,
+    ISSUE_WARNINGS,
     OBSERVATION_MAX_AGE,
     OPEN_METEO_INTERVAL,
     THUNDER_MAX_AGE,
@@ -146,6 +148,7 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         self._analysis_key: tuple[str, str] | None = None  # (basetime, validtime)
         self._analysis_checked: datetime | None = None
         self._warnings_at: datetime | None = None
+        self._warnings_ok: datetime | None = None  # 最後に取れた時刻（一度も無ければ、最初に試した時刻）
         self._thunder: ThunderState | None = None
         self._failing: dict[str, str] = {}
 
@@ -363,6 +366,28 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         else:
             self._recovered(SOURCE_WARNING_DATA)
 
+    def _check_warnings_issue(self, now: datetime) -> None:
+        """警報・注意報が取れない状態が続いたら「修理」に出し、取れたら消す.
+
+        センサーが使用不可になるだけでは、警報が来ないことに気づきにくいため。
+        """
+        issue_id = f"{ISSUE_WARNINGS}_{self.config_entry.entry_id}"
+        if self._warnings_at is not None and self._warnings_at >= now:
+            self._warnings_ok = self._warnings_at
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+        if self._warnings_ok is None:
+            self._warnings_ok = now
+        if now - self._warnings_ok > WARNING_MAX_AGE:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_WARNINGS,
+            )
+
     async def _async_update_data(self) -> JmaData:
         now = dt_util.utcnow()
         s = self.settings
@@ -376,6 +401,7 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         warning_area = s.get(CONF_WARNING_AREA)
         if warning_area:
             await self._update_warnings(s[CONF_OFFICE], warning_area)
+            self._check_warnings_issue(now)
         await self._update_thunder()
         if _due(self._analysis_checked, now, ANALYSIS_INTERVAL):
             self._analysis_checked = now

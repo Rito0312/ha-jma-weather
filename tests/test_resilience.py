@@ -130,3 +130,27 @@ async def test_slow_grid_does_not_hold_back_warnings(hass: HomeAssistant, setup_
             await _setup(hass, entry(warning_area=SAPPORO_CITY))
     assert _sensor(hass, "warnings").state == "着雪注意報"
     assert _problems(hass, "天気分布予報")
+
+
+async def test_repair_issue_when_warnings_stop(hass: HomeAssistant, setup_home, api, freezer):
+    """警報が30分より長く取れなければ「修理」に出し、回復したら消す."""
+    freezer.move_to(NOW)
+    e = entry(warning_area=SAPPORO_CITY)
+    await _setup(hass, e)
+    assert _issues(hass) == []
+    api.warnings.side_effect = JmaError("down")
+    for _ in range(6):
+        await _tick(hass, freezer)
+    assert _issues(hass) == []  # 30分までは前回の値
+    await _tick(hass, freezer)
+    assert _issues(hass) == ["warnings_unavailable"]
+    api.warnings.side_effect = None
+    await _tick(hass, freezer)
+    assert _issues(hass) == []
+    # 出たまま統合を外しても残らない
+    api.warnings.side_effect = JmaError("down")
+    for _ in range(7):
+        await _tick(hass, freezer)
+    assert _issues(hass)
+    await hass.config_entries.async_unload(e.entry_id)
+    assert _issues(hass) == []

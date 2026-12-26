@@ -65,5 +65,11 @@
         "name": "Warnings and advisories"
       }
     }
+  },
+  "issues": {
+    "warnings_unavailable": {
+      "title": "JMA warnings are not being received",
+      "description": "Weather warnings and advisories have not been received from JMA for more than 30 minutes, so the warning sensors are unavailable. Check official sources for warnings. If this continues, JMA may have changed its data format, or the municipality code may have changed (you can choose it again in the integration options)."
+    }
   }
 }
