@@ -58,3 +58,15 @@ async def test_grid_times_failure_clears(hass: HomeAssistant, setup_home, api, f
         await _tick(hass, freezer)
     assert _problems(hass, "天気分布予報") == []
     assert api.grid_layer.await_count == layers  # 同じ発表は取り直さない
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_open_meteo_times_are_jst(hass: HomeAssistant, setup_home, api):
+    """HA のタイムゾーンが日本でなくても、日本時間で要求した Open-Meteo の時刻は日本時間で読む."""
+    await hass.config.async_update(time_zone="UTC")
+    api.observations.side_effect = JmaError("down")
+    e = entry()
+    await _setup(hass, e)
+    om = e.runtime_data.data.open_meteo
+    assert om.current.time.utcoffset() == timedelta(hours=9)
+    assert all(h.time.utcoffset() == timedelta(hours=9) for h in om.hours)

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 import zlib
 
@@ -60,6 +60,9 @@ from .thunder import (
 from .warnings import WarningFormatError, WarningState, parse_warnings
 
 _LOGGER = logging.getLogger(__name__)
+
+# Open-Meteo には timezone=Asia/Tokyo で要求する。時差の付かない時刻は HA の設定に関係なく日本時間
+OPEN_METEO_TZ = timezone(timedelta(hours=9))
 
 SOURCE_AMEDAS = "アメダス"
 SOURCE_FORECAST = "気象庁の天気予報"
@@ -186,7 +189,7 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
             self._problem(SOURCE_OPEN_METEO, f"取得に失敗しました（{err}）")
             return
         try:
-            om = parse_open_meteo(raw, dt_util.get_default_time_zone())
+            om = parse_open_meteo(raw, OPEN_METEO_TZ)
         except (KeyError, TypeError, ValueError, IndexError, AttributeError) as err:
             self._problem(SOURCE_OPEN_METEO, f"読み取れません（{err!r}）")
             return
