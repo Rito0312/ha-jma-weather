@@ -86,6 +86,14 @@ def _extract(body: bytes, element: str, latitude: float, longitude: float):
     return grid_point_value(data, latitude, longitude)
 
 
+def _due(last: datetime | None, now: datetime, interval: timedelta) -> bool:
+    """前回から interval たったか.
+
+    更新は5分ごとなので、取得にかかった数秒の差で次の5分後まで延びないよう、1分早くても「たった」とみなす。
+    """
+    return last is None or now - last >= interval - timedelta(minutes=1)
+
+
 @dataclass
 class JmaData:
     observations: list[Observation]
@@ -350,18 +358,18 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
 
         await self._update_observations(s[CONF_STATION])
         # 成功してから一定時間は取り直さない（失敗中は5分ごとに試す）
-        if self._forecast_at is None or now - self._forecast_at >= FORECAST_INTERVAL:
+        if _due(self._forecast_at, now, FORECAST_INTERVAL):
             await self._update_forecast(s[CONF_OFFICE], s[CONF_AREA], s.get(CONF_TEMP_STATION))
-        if self._om_at is None or now - self._om_at >= OPEN_METEO_INTERVAL:
+        if _due(self._om_at, now, OPEN_METEO_INTERVAL):
             await self._update_open_meteo()
         warning_area = s.get(CONF_WARNING_AREA)
         if warning_area:
             await self._update_warnings(s[CONF_OFFICE], warning_area)
         await self._update_thunder()
-        if self._analysis_checked is None or now - self._analysis_checked >= ANALYSIS_INTERVAL:
+        if _due(self._analysis_checked, now, ANALYSIS_INTERVAL):
             self._analysis_checked = now
             await self._update_analysis()
-        if self._grid_checked is None or now - self._grid_checked >= GRID_INTERVAL:
+        if _due(self._grid_checked, now, GRID_INTERVAL):
             self._grid_checked = now
             await self._update_grid()
 

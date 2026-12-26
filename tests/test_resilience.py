@@ -70,3 +70,22 @@ async def test_open_meteo_times_are_jst(hass: HomeAssistant, setup_home, api):
     om = e.runtime_data.data.open_meteo
     assert om.current.time.utcoffset() == timedelta(hours=9)
     assert all(h.time.utcoffset() == timedelta(hours=9) for h in om.hours)
+
+
+async def test_interval_is_kept_when_fetching_takes_time(hass: HomeAssistant, setup_home, api, freezer):
+    """取得に数秒かかっても、30分ごとの取得が35分ごとにずれない."""
+    freezer.move_to(NOW)
+    raw = api.forecast.return_value
+
+    async def slow(_office):
+        freezer.tick(timedelta(seconds=3))
+        return raw
+
+    api.forecast.side_effect = slow
+    await _setup(hass, entry())
+    assert api.forecast.await_count == 1
+    start = dt_util.parse_datetime(NOW)
+    for i in range(1, 7):  # 5分ごとの更新を6回（30分後まで）
+        freezer.move_to(start + timedelta(minutes=5 * i, seconds=1))
+        await hass.config_entries.async_entries(DOMAIN)[0].runtime_data.async_refresh()
+    assert api.forecast.await_count == 2
