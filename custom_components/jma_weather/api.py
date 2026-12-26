@@ -21,6 +21,8 @@ from .const import (
     URL_GRID,
     URL_GRID_TIMES,
     URL_OPEN_METEO,
+    URL_THUNDER_TILE,
+    URL_THUNDER_TIMES,
     URL_WARNING,
 )
 from .parse import Observation, parse_amedas_point, point_file_names
@@ -166,6 +168,17 @@ class JmaApi:
         """推計気象分布（天気）のタイル1枚（PNG、数KB）."""
         return await self._get_bytes(
             URL_ANALYSIS_TILE.format(basetime=basetime, validtime=validtime, z=z, x=x, y=y),
+            max_bytes=1024 * 1024,
+        )
+
+    async def thunder_times(self) -> Any:
+        """雷ナウキャストの時刻の一覧（解析と予測が混ざっている）."""
+        return await self._get(URL_THUNDER_TIMES)
+
+    async def thunder_tile(self, basetime: str, z: int, x: int, y: int) -> bytes:
+        """雷の活動度（解析）のタイル1枚（PNG、1KB 前後）."""
+        return await self._get_bytes(
+            URL_THUNDER_TILE.format(basetime=basetime, validtime=basetime, z=z, x=x, y=y),
             max_bytes=1024 * 1024,
         )
 

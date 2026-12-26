@@ -1,4 +1,4 @@
-"""取得の調整（アメダス・警報5分ごと、気象庁の予報30分ごと、Open-Meteo 30分ごと）."""
+"""取得の調整（アメダス・警報・雷5分ごと、気象庁の予報30分ごと、Open-Meteo 30分ごと）."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -26,6 +26,7 @@ from .const import (
     GRID_INTERVAL,
     OBSERVATION_MAX_AGE,
     OPEN_METEO_INTERVAL,
+    THUNDER_MAX_AGE,
     UPDATE_INTERVAL,
     WARNING_MAX_AGE,
 )
@@ -48,6 +49,14 @@ from .parse import (
     parse_target_times,
     utc_stamp,
 )
+from .thunder import (
+    THUNDER_ZOOM,
+    ThunderState,
+    latest_thunder_time,
+    thunder_pixels,
+    thunder_state,
+    tile_colors,
+)
 from .warnings import WarningFormatError, WarningState, parse_warnings
 
 _LOGGER = logging.getLogger(__name__)
@@ -57,6 +66,7 @@ SOURCE_FORECAST = "気象庁の天気予報"
 SOURCE_OPEN_METEO = "Open-Meteo"
 SOURCE_GRID = "天気分布予報"
 SOURCE_ANALYSIS = "推計気象分布"
+SOURCE_THUNDER = "雷ナウキャスト"
 SOURCE_WARNING = "警報・注意報"
 SOURCE_WARNING_DATA = "警報・注意報のデータ"
 
@@ -84,6 +94,8 @@ class JmaData:
     analysis_time: datetime | None = None
     # 警報・注意報（市区町村を設定していなければ None）
     warnings: WarningState | None = None
+    # 雷の活動度（新しいものだけ）
+    thunder: ThunderState | None = None
     problems: list[str] = field(default_factory=list)
 
 
@@ -112,6 +124,7 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         self._analysis_key: tuple[str, str] | None = None  # (basetime, validtime)
         self._analysis_checked: datetime | None = None
         self._warnings_at: datetime | None = None
+        self._thunder: ThunderState | None = None
         self._failing: dict[str, str] = {}
 
     @property
@@ -271,6 +284,35 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         self._analysis_key = (basetime, validtime)
         self._recovered(SOURCE_ANALYSIS)
 
+    async def _update_thunder(self) -> None:
+        try:
+            basetime = latest_thunder_time(await self.api.thunder_times())
+            when = utc_stamp(basetime)
+            if self._thunder is None or self._thunder.time != when:
+                pixels = thunder_pixels(self.hass.config.latitude, self.hass.config.longitude)
+                colors = []
+                for (x, y), wanted in pixels.items():
+                    body = await self.api.thunder_tile(basetime, THUNDER_ZOOM, x, y)
+                    colors += await self.hass.async_add_executor_job(tile_colors, body, wanted)
+                self._thunder = thunder_state(when, colors)
+        except JmaError as err:
+            self._problem(SOURCE_THUNDER, f"取得に失敗しました（{err}）")
+            return
+        except (ValueError, TypeError, IndexError, zlib.error) as err:
+            self._problem(SOURCE_THUNDER, f"読み取れません（データの形式が変わった可能性: {err}）")
+            return
+        except Exception as err:  # noqa: BLE001
+            # 雷の読み取りの想定外の失敗で、天気まで使用不可にしない
+            _LOGGER.exception("雷ナウキャストの読み取りで想定外のエラー")
+            self._problem(SOURCE_THUNDER, f"読み取れません（想定外のエラー: {err!r}）")
+            return
+        if dt_util.utcnow() - when > THUNDER_MAX_AGE:
+            self._problem(SOURCE_THUNDER, f"新しい解析がありません（最新は {when.isoformat()}）")
+        elif self._thunder.unknown_colors:
+            self._problem(SOURCE_THUNDER, f"知らない色 {self._thunder.unknown_colors}（活動度2として数えます）")
+        else:
+            self._recovered(SOURCE_THUNDER)
+
     async def _update_warnings(self, office: str, area: str) -> None:
         try:
             raw = await self.api.warnings(office)
@@ -311,6 +353,7 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
         warning_area = s.get(CONF_WARNING_AREA)
         if warning_area:
             await self._update_warnings(s[CONF_OFFICE], warning_area)
+        await self._update_thunder()
         if self._analysis_checked is None or now - self._analysis_checked >= ANALYSIS_INTERVAL:
             self._analysis_checked = now
             await self._update_analysis()
@@ -340,6 +383,11 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
             and now - self._warnings_at <= WARNING_MAX_AGE
         ) else None
 
+        # 雷の活動度も、古いものを出し続けない
+        thunder = self._thunder if (
+            self._thunder and now - self._thunder.time <= THUNDER_MAX_AGE
+        ) else None
+
         if not any(o.temperature is not None for o in observations) and forecast is None and om is None:
             raise UpdateFailed("アメダス・気象庁の天気予報・Open-Meteo のどれも取得できません")
         return JmaData(
@@ -348,6 +396,7 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
             open_meteo=om,
             grid=grid,
             warnings=warnings,
+            thunder=thunder,
             analysis=analysis,
             analysis_time=analysis_time,
             problems=[f"{k}: {v}" for k, v in self._failing.items()],

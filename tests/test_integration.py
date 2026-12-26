@@ -25,6 +25,8 @@ from custom_components.jma_weather.const import (
 )
 from custom_components.jma_weather.parse import parse_amedas_point
 
+from test_thunder import rgba_png
+
 pytestmark = pytest.mark.usefixtures("enable_custom_integrations")
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -165,8 +167,21 @@ def api():
         # 推計気象分布: 既定は古い時刻（90分より前）なので使われない。新しいものは各テストで
         mock.analysis_times.return_value = analysis_times(ANALYSIS_STALE)
         mock.analysis_tile.return_value = (FIXTURES / "analysis_wthr_10_457_188.png").read_bytes()
+        # 雷ナウキャスト: 既定は新しい解析で、雷なし
+        mock.thunder_times.return_value = thunder_times(THUNDER_FRESH)
+        mock.thunder_tile.return_value = rgba_png()
         cls.return_value = mock
         yield mock
+
+
+THUNDER_FRESH = "20261117033000"
+
+
+def thunder_times(basetime):
+    return [
+        {"basetime": basetime, "validtime": "20261117043000", "elements": ["thns", "trns"]},
+        {"basetime": basetime, "validtime": basetime, "elements": ["thns", "trns", "liden"]},
+    ]
 
 
 # 推計気象分布の時刻（UTC）。NOW は 03:35 UTC
@@ -576,7 +591,8 @@ async def test_warning_sensors(hass: HomeAssistant, setup_home, api):
 @pytest.mark.freeze_time(NOW)
 async def test_no_warning_area_no_sensors(hass: HomeAssistant, setup_home, api):
     await _setup(hass, entry())
-    assert hass.states.async_all("sensor") == []
+    # 雷の活動度のセンサーだけ
+    assert [s.entity_id for s in hass.states.async_all("sensor")] == [thunder_id(hass)]
     api.warnings.assert_not_awaited()
 
 
@@ -676,11 +692,12 @@ async def test_clearing_area_removes_sensors(hass: HomeAssistant, setup_home, ap
 
     e = entry(warning_area="0110000")
     await _setup(hass, e)
-    assert len(hass.states.async_all("sensor")) == 2
+    assert len(hass.states.async_all("sensor")) == 3  # 雷・警報の段階・警報の一覧
     hass.config_entries.async_update_entry(e, options={**e.options, CONF_WARNING_AREA: None})
     await hass.async_block_till_done()
     reg = er.async_get(hass)
-    assert not [x for x in reg.entities.values() if x.platform == DOMAIN and x.domain == "sensor"]
+    assert [x.entity_id for x in reg.entities.values()
+            if x.platform == DOMAIN and x.domain == "sensor"] == [thunder_id(hass)]
 
 
 @pytest.mark.freeze_time(NOW)
@@ -860,3 +877,84 @@ async def test_analysis_tile_fetched_once_per_time(hass: HomeAssistant, setup_ho
         async_fire_time_changed(hass, dt_util.utcnow())
         await hass.async_block_till_done()
     assert api.analysis_tile.await_count == 2
+
+
+# ---- 雷ナウキャスト ----
+def thunder_id(hass):
+    from homeassistant.helpers import entity_registry as er
+
+    [found] = [e.entity_id for e in er.async_get(hass).entities.values()
+               if e.unique_id.endswith("_thunder_level")]
+    return found
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_thunder_none(hass, setup_home, api):
+    await _setup(hass, entry())
+    state = hass.states.get(thunder_id(hass))
+    assert state.state == "0"
+    assert state.attributes["kind"] == "なし"
+    assert state.attributes["distance_km"] is None
+    # 札幌は2枚にまたがる
+    assert api.thunder_tile.await_count == 2
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_thunder_near_home(hass, setup_home, api):
+    from custom_components.jma_weather.thunder import thunder_pixels
+
+    pixels = thunder_pixels(*HOME)
+    tile, points = next(iter(pixels.items()))
+    px, py, distance = points[0]
+    assert distance > 0
+
+    async def thunder_tile(basetime, z, x, y):
+        assert (basetime, z) == (THUNDER_FRESH, 8)
+        return rgba_png({(px, py): (200, 0, 255, 255)} if (x, y) == tile else None)
+
+    api.thunder_tile.side_effect = thunder_tile
+    await _setup(hass, entry())
+    state = hass.states.get(thunder_id(hass))
+    assert state.state == "4"
+    assert state.attributes["home_level"] == 0
+    assert state.attributes["distance_km"] == round(distance, 1)
+
+
+@pytest.mark.parametrize("failure", ["times", "tile", "format", "old", "crash"])
+@pytest.mark.freeze_time(NOW)
+async def test_thunder_failure_keeps_weather(hass, setup_home, api, failure):
+    if failure == "times":
+        api.thunder_times.side_effect = JmaError("x")
+    elif failure == "tile":
+        api.thunder_tile.side_effect = JmaError("x")
+    elif failure == "format":
+        api.thunder_tile.return_value = b"not a png"
+    elif failure == "old":
+        api.thunder_times.return_value = thunder_times("20261117025000")
+    else:
+        api.thunder_times.side_effect = RuntimeError("x")
+    await _setup(hass, entry())
+    assert hass.states.get(thunder_id(hass)).state == "unavailable"
+    [weather] = hass.states.async_all("weather")
+    assert weather.state != "unavailable"
+    assert any("雷ナウキャスト" in p for p in weather.attributes["problems"])
+
+
+async def test_thunder_same_time_is_not_fetched_again_then_goes_stale(hass, setup_home, api, freezer):
+    freezer.move_to(NOW)
+    e = entry()
+    await _setup(hass, e)
+    count = api.thunder_tile.await_count
+    freezer.tick(timedelta(minutes=5))
+    await e.runtime_data.async_refresh()
+    assert api.thunder_tile.await_count == count
+    assert hass.states.get(thunder_id(hass)).state == "0"
+    # 30分より古くなったら使用不可、新しい解析が出たら戻る
+    freezer.tick(timedelta(minutes=25))
+    await e.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(thunder_id(hass)).state == "unavailable"
+    api.thunder_times.return_value = thunder_times("20261117040000")
+    await e.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(thunder_id(hass)).state == "0"

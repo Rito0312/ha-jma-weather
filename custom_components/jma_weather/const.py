@@ -32,6 +32,12 @@ URL_ANALYSIS_TILE = (
 )
 URL_GRID = BASE + "/jmatile/data/wdist/{basetime}/none/{validtime}/surf/{element}/data.geojson"
 
+# 雷ナウキャスト（雷の活動度、1km・10分ごと）。N3 は雷・竜巻の時刻の一覧
+URL_THUNDER_TIMES = f"{BASE}/jmatile/data/nowc/targetTimes_N3.json"
+URL_THUNDER_TILE = (
+    BASE + "/jmatile/data/nowc/{basetime}/none/{validtime}/surf/thns/{z}/{x}/{y}.png"
+)
+
 UPDATE_INTERVAL = timedelta(minutes=5)
 FORECAST_INTERVAL = timedelta(minutes=30)
 OPEN_METEO_INTERVAL = timedelta(minutes=30)
@@ -47,4 +53,6 @@ OBSERVATION_MAX_AGE = timedelta(hours=2)
 FORECAST_MAX_AGE = timedelta(hours=12)
 # 警報・注意報の取得に失敗しても、これより新しければ前回の値を使う
 WARNING_MAX_AGE = timedelta(minutes=30)
+# 雷の活動度がこれより古ければ使わない（10分ごと、約4分後に出る）
+THUNDER_MAX_AGE = timedelta(minutes=30)
 REQUEST_TIMEOUT = 20

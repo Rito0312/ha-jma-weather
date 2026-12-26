@@ -55,6 +55,9 @@
   },
   "entity": {
     "sensor": {
+      "thunder_level": {
+        "name": "雷の活動度"
+      },
       "warning_level": {
         "name": "警報の段階"
       },

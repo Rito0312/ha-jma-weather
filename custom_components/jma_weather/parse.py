@@ -1,6 +1,7 @@
 """気象庁のデータを Home Assistant の天気に変換する（HA に依存しない部分）."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 import math
@@ -788,13 +789,22 @@ def analysis_tile_position(latitude: float, longitude: float, zoom: int = ANALYS
     return x, y, px, py
 
 
-def png_palette_pixel(data: bytes, px: int, py: int) -> tuple[int, int, int] | None:
-    """パレット形式の PNG の1画素の色（透明なら None）.
+@dataclass
+class PngParts:
+    """PNG の中身（画素はまだ展開していない）."""
 
-    推計気象分布のタイルはパレット形式（4bit）。必要な行までだけ展開する。
-    データの無いところは、全面透明の灰色＋透明度の PNG が返る（その画素が透明なら None）。
-    想定外の形式は ValueError。
-    """
+    width: int
+    height: int
+    depth: int
+    color_type: int
+    interlace: int
+    palette: list[tuple[int, int, int]]
+    alpha: list[int]  # パレットの透明度（tRNS）
+    idat: bytes
+
+
+def read_png(data: bytes) -> PngParts:
+    """PNG を読む。壊れていれば ValueError."""
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError("PNG ではありません")
     pos = 8
@@ -821,26 +831,26 @@ def png_palette_pixel(data: bytes, px: int, py: int) -> tuple[int, int, int] | N
             break
     if header is None or len(header) != 13:
         raise ValueError("PNG のヘッダがありません")
-    width = int.from_bytes(header[0:4], "big")
-    height = int.from_bytes(header[4:8], "big")
-    depth, color_type, interlace = header[8], header[9], header[12]
-    palette_png = color_type == 3 and depth in (1, 2, 4, 8) and palette
-    grey_alpha = color_type == 4 and depth == 8  # データなしのタイル
-    if interlace != 0 or not (palette_png or grey_alpha):
-        raise ValueError(f"想定外の PNG（色の形式 {color_type}、ビット数 {depth}、インターレース {interlace}）")
-    if not (0 <= px < width and 0 <= py < height):
-        raise ValueError("画素がタイルの外です")
-    bits = 16 if grey_alpha else depth  # 1画素のビット数
-    bpp = max(1, bits // 8)  # フィルタで比べる左の画素までのバイト数
-    stride = (width * bits + 7) // 8
-    decomp = zlib.decompressobj()
-    need = (py + 1) * (stride + 1)
-    raw = decomp.decompress(bytes(idat), need)
+    return PngParts(
+        width=int.from_bytes(header[0:4], "big"),
+        height=int.from_bytes(header[4:8], "big"),
+        depth=header[8],
+        color_type=header[9],
+        interlace=header[12],
+        palette=palette,
+        alpha=alpha,
+        idat=bytes(idat),
+    )
+
+
+def png_rows(idat: bytes, stride: int, bpp: int, rows: int) -> Iterator[bytearray]:
+    """先頭から rows 行を展開し、フィルタを外して1行ずつ返す（stride は1行、bpp は1画素のバイト数）."""
+    need = rows * (stride + 1)
+    raw = zlib.decompressobj().decompress(idat, need)
     if len(raw) < need:
         raise ValueError("PNG のデータが足りません")
     prev = bytearray(stride)
-    line = bytearray(stride)
-    for row in range(py + 1):
+    for row in range(rows):
         start = row * (stride + 1)
         kind = raw[start]
         line = bytearray(raw[start + 1:start + 1 + stride])
@@ -865,18 +875,46 @@ def png_palette_pixel(data: bytes, px: int, py: int) -> tuple[int, int, int] | N
                 line[i] = (line[i] + pred) & 0xFF
         elif kind != 0:
             raise ValueError(f"想定外の PNG のフィルタ {kind}")
+        yield line
         prev = line
+
+
+def palette_index(line: bytes, x: int, depth: int) -> int:
+    """パレット形式の1行から、x 番目の画素の番号."""
+    bit = x * depth
+    return (line[bit // 8] >> (8 - depth - bit % 8)) & ((1 << depth) - 1)
+
+
+def png_palette_pixel(data: bytes, px: int, py: int) -> tuple[int, int, int] | None:
+    """パレット形式の PNG の1画素の色（透明なら None）.
+
+    推計気象分布のタイルはパレット形式（4bit）。必要な行までだけ展開する。
+    データの無いところは、全面透明の灰色＋透明度の PNG が返る（その画素が透明なら None）。
+    想定外の形式は ValueError。
+    """
+    png = read_png(data)
+    palette_png = png.color_type == 3 and png.depth in (1, 2, 4, 8) and png.palette
+    grey_alpha = png.color_type == 4 and png.depth == 8  # データなしのタイル
+    if png.interlace != 0 or not (palette_png or grey_alpha):
+        raise ValueError(
+            f"想定外の PNG（色の形式 {png.color_type}、ビット数 {png.depth}、インターレース {png.interlace}）"
+        )
+    if not (0 <= px < png.width and 0 <= py < png.height):
+        raise ValueError("画素がタイルの外です")
+    bits = 16 if grey_alpha else png.depth  # 1画素のビット数
+    line = bytearray()
+    for line in png_rows(png.idat, (png.width * bits + 7) // 8, max(1, bits // 8), py + 1):
+        pass
     if grey_alpha:
         if line[px * 2 + 1] == 0:
             return None
         raise ValueError("想定外の PNG（灰色＋透明度で、透明でない画素）")
-    bit = px * depth
-    index = (line[bit // 8] >> (8 - depth - bit % 8)) & ((1 << depth) - 1)
-    if index >= len(palette):
+    index = palette_index(line, px, png.depth)
+    if index >= len(png.palette):
         raise ValueError("パレットの範囲外の色です")
-    if index < len(alpha) and alpha[index] == 0:
+    if index < len(png.alpha) and png.alpha[index] == 0:
         return None
-    return palette[index]
+    return png.palette[index]
 
 
 # 灰色: 凡例に無く、天気が決められない（データなし）ところの色とみられる

@@ -55,6 +55,9 @@
   },
   "entity": {
     "sensor": {
+      "thunder_level": {
+        "name": "Thunder level"
+      },
       "warning_level": {
         "name": "Warning level"
       },

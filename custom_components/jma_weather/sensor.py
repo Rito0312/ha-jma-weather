@@ -1,4 +1,4 @@
-"""気象警報・注意報のセンサー（市区町村を設定したときだけ作る）."""
+"""雷の活動度のセンサーと、気象警報・注意報のセンサー（市区町村を設定したときだけ作る）."""
 from __future__ import annotations
 
 from typing import Any
@@ -13,6 +13,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import CONF_WARNING_AREA, CONF_WARNING_AREA_NAME, DOMAIN
 from .coordinator import JmaCoordinator
+from .thunder import THUNDER_NAMES, THUNDER_RADIUS_KM, ThunderState
 from .warnings import LEVEL_NAMES, WarningState
 
 # 状態の文字列の上限（HA の状態は255文字まで）
@@ -20,6 +21,7 @@ _MAX_STATE = 255
 
 _KEYS = ("warning_level", "warnings")
 
+THUNDER_PAGE = "https://www.jma.go.jp/bosai/nowc/"
 WARNING_PAGE = "https://www.jma.go.jp/bosai/warning/"
 
 
@@ -27,6 +29,7 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator: JmaCoordinator = entry.runtime_data
+    async_add_entities([JmaThunderSensor(coordinator, entry)])
     settings = {**entry.data, **entry.options}
     if not settings.get(CONF_WARNING_AREA):
         # 市区町村の設定を外したら、前に作ったセンサーを消す（使用不可のまま残さない）
@@ -41,9 +44,8 @@ async def async_setup_entry(
     )
 
 
-class _WarningEntity(CoordinatorEntity[JmaCoordinator], SensorEntity):
+class _JmaSensor(CoordinatorEntity[JmaCoordinator], SensorEntity):
     _attr_has_entity_name = True
-    _attr_attribution = "気象庁ホームページの警報・注意報のデータ（非公式の取得方法）"
 
     def __init__(self, coordinator: JmaCoordinator, entry: ConfigEntry, key: str) -> None:
         super().__init__(coordinator)
@@ -57,6 +59,53 @@ class _WarningEntity(CoordinatorEntity[JmaCoordinator], SensorEntity):
             entry_type=DeviceEntryType.SERVICE,
             configuration_url="https://www.jma.go.jp/bosai/forecast/",
         )
+
+
+class JmaThunderSensor(_JmaSensor):
+    """自宅の周りの雷の活動度（雷ナウキャストの解析）.
+
+    0=なし, 1=雷可能性あり, 2=雷あり, 3=やや激しい雷, 4=激しい雷。
+    """
+
+    _attr_icon = "mdi:weather-lightning"
+    _attr_attribution = "気象庁ホームページの雷ナウキャストのデータ（非公式の取得方法）"
+
+    def __init__(self, coordinator: JmaCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator, entry, "thunder_level")
+
+    @property
+    def _state(self) -> ThunderState | None:
+        data = self.coordinator.data
+        return data.thunder if data else None
+
+    @property
+    def available(self) -> bool:
+        # 新しい解析が取れない状態が続いたら使用不可（「なし」と区別する）
+        return super().available and self._state is not None
+
+    @property
+    def native_value(self) -> int | None:
+        state = self._state
+        return state.level if state else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        state = self._state
+        if state is None:
+            return {}
+        return {
+            "kind": THUNDER_NAMES[state.level],
+            "home_level": state.home_level,
+            "distance_km": state.distance_km,
+            "radius_km": THUNDER_RADIUS_KM,
+            "analysis_time": state.time.isoformat(),
+            "has_unknown": bool(state.unknown_colors),
+            "source_url": THUNDER_PAGE,
+        }
+
+
+class _WarningEntity(_JmaSensor):
+    _attr_attribution = "気象庁ホームページの警報・注意報のデータ（非公式の取得方法）"
 
     @property
     def _state(self) -> WarningState | None:
