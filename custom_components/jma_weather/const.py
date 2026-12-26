@@ -56,3 +56,5 @@ WARNING_MAX_AGE = timedelta(minutes=30)
 # 雷の活動度がこれより古ければ使わない（10分ごと、約4分後に出る）
 THUNDER_MAX_AGE = timedelta(minutes=30)
 REQUEST_TIMEOUT = 20
+# 天気分布予報（約40ファイル）の取得全体の上限（秒）。遅いときに警報・天気の更新を待たせない
+GRID_TIMEOUT = 60

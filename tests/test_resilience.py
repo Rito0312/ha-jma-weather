@@ -117,3 +117,16 @@ async def test_setup_with_only_warnings(hass: HomeAssistant, setup_home, api):
     assert e.state is ConfigEntryState.LOADED
     assert _sensor(hass, "warnings").state == "着雪注意報"
     assert hass.states.get(_entity_id(hass)).state == "unavailable"
+
+
+async def test_slow_grid_does_not_hold_back_warnings(hass: HomeAssistant, setup_home, api):
+    """天気分布予報（約40ファイル）が遅いときは途中でやめ、警報・天気を待たせない."""
+    async def stuck(*_args):
+        await asyncio.Event().wait()
+
+    api.grid_layer.side_effect = stuck
+    with patch("custom_components.jma_weather.coordinator.GRID_TIMEOUT", 0.05, create=True):
+        async with asyncio.timeout(5):
+            await _setup(hass, entry(warning_area=SAPPORO_CITY))
+    assert _sensor(hass, "warnings").state == "着雪注意報"
+    assert _problems(hass, "天気分布予報")

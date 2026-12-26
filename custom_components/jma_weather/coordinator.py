@@ -1,6 +1,7 @@
 """取得の調整（アメダス・警報・雷5分ごと、気象庁の予報30分ごと、Open-Meteo 30分ごと）."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import logging
@@ -24,6 +25,7 @@ from .const import (
     ANALYSIS_INTERVAL,
     ANALYSIS_MAX_AGE,
     GRID_INTERVAL,
+    GRID_TIMEOUT,
     OBSERVATION_MAX_AGE,
     OPEN_METEO_INTERVAL,
     THUNDER_MAX_AGE,
@@ -380,7 +382,11 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
             await self._update_analysis()
         if _due(self._grid_checked, now, GRID_INTERVAL):
             self._grid_checked = now
-            await self._update_grid()
+            try:
+                async with asyncio.timeout(GRID_TIMEOUT):
+                    await self._update_grid()
+            except TimeoutError:
+                self._problem(SOURCE_GRID, f"取得に{GRID_TIMEOUT}秒より長くかかったためやめました")
 
         observations = [o for o in self._observations if now - o.time <= OBSERVATION_MAX_AGE]
         forecast = self._forecast if (
