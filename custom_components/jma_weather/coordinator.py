@@ -109,6 +109,15 @@ class JmaData:
     thunder: ThunderState | None = None
     problems: list[str] = field(default_factory=list)
 
+    @property
+    def has_weather(self) -> bool:
+        """天気の元データが1つでもあるか."""
+        return (
+            any(o.temperature is not None for o in self.observations)
+            or self.forecast is not None
+            or self.open_meteo is not None
+        )
+
 
 class JmaCoordinator(DataUpdateCoordinator[JmaData]):
     config_entry: ConfigEntry
@@ -400,9 +409,7 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
             self._thunder and now - self._thunder.time <= THUNDER_MAX_AGE
         ) else None
 
-        if not any(o.temperature is not None for o in observations) and forecast is None and om is None:
-            raise UpdateFailed("アメダス・気象庁の天気予報・Open-Meteo のどれも取得できません")
-        return JmaData(
+        data = JmaData(
             observations=observations,
             forecast=forecast,
             open_meteo=om,
@@ -413,3 +420,7 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
             analysis_time=analysis_time,
             problems=[f"{k}: {v}" for k, v in self._failing.items()],
         )
+        # 警報・注意報が取れていれば、天気が全部だめでも失敗にしない（警報のセンサーまで使用不可にしない）
+        if not data.has_weather and warnings is None:
+            raise UpdateFailed("アメダス・気象庁の天気予報・Open-Meteo のどれも取得できません")
+        return data

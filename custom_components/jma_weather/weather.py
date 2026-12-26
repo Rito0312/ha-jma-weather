@@ -66,6 +66,11 @@ class JmaWeather(SingleCoordinatorWeatherEntity[JmaCoordinator]):
             configuration_url="https://www.jma.go.jp/bosai/forecast/",
         )
 
+    @property
+    def available(self) -> bool:
+        # 警報だけ取れているときは更新は成功になるが、天気は出せない
+        return super().available and self._data is not None and self._data.has_weather
+
     # ---- 元データ ----
 
     @property

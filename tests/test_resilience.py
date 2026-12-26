@@ -89,3 +89,31 @@ async def test_interval_is_kept_when_fetching_takes_time(hass: HomeAssistant, se
         freezer.move_to(start + timedelta(minutes=5 * i, seconds=1))
         await hass.config_entries.async_entries(DOMAIN)[0].runtime_data.async_refresh()
     assert api.forecast.await_count == 2
+
+
+async def test_warnings_stay_when_weather_is_all_down(hass: HomeAssistant, setup_home, api, freezer):
+    """天気の元データが全部取れなくても、警報が取れていれば警報のセンサーは使える."""
+    freezer.move_to(NOW)
+    await _setup(hass, entry(warning_area=SAPPORO_CITY))
+    weather = _entity_id(hass)
+    for source in (api.observations, api.forecast, api.open_meteo):
+        source.side_effect = JmaError("down")
+    for _ in range(12 * 12 + 2):  # 12時間は前回の予報を使うので、それより後
+        freezer.tick(timedelta(minutes=5))
+        await hass.config_entries.async_entries(DOMAIN)[0].runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(weather).state == "unavailable"
+    assert _sensor(hass, "warnings").state == "着雪注意報"
+    assert _sensor(hass, "warning_level").state == "2"
+
+
+@pytest.mark.freeze_time(NOW)
+async def test_setup_with_only_warnings(hass: HomeAssistant, setup_home, api):
+    """起動時に天気の元データが全部取れなくても、警報のセンサーは作る."""
+    for source in (api.observations, api.forecast, api.open_meteo):
+        source.side_effect = JmaError("down")
+    e = entry(warning_area=SAPPORO_CITY)
+    await _setup(hass, e)
+    assert e.state is ConfigEntryState.LOADED
+    assert _sensor(hass, "warnings").state == "着雪注意報"
+    assert hass.states.get(_entity_id(hass)).state == "unavailable"
