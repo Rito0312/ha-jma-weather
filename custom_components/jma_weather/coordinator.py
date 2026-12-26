@@ -206,7 +206,8 @@ class JmaCoordinator(DataUpdateCoordinator[JmaData]):
             return
         base = utc_stamp(basetime)
         if self._grid is not None and self._grid.basetime == base:
-            return  # 新しい発表は無い
+            self._recovered(SOURCE_GRID)  # 時刻の一覧は取れた（新しい発表は無い）
+            return
         tz = dt_util.get_default_time_zone()
         grid_steps: list[GridStep] = []
         daily_min: dict = {}
